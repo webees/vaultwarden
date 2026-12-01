@@ -27,6 +27,10 @@ case "$OPERATION" in
   check-freshness|notify-test|snapshots|verify|restore-test|backup)
     command="/restic.sh ${OPERATION}"
     ;;
+  diagnostics)
+    # shellcheck disable=SC2016 # Variables expand inside the remote shell.
+    command='printf "%s\n" "== status =="; tail -n 20 /data/backup-status.txt 2>/dev/null || true; printf "%s\n" "== disk =="; df -h /data; printf "%s\n" "== recent restic log =="; latest=$(ls -t /data/restic-logs/*.log 2>/dev/null | head -n 1); if [ -n "$latest" ]; then printf "file=%s\n" "$latest"; grep -E "Repository access|Fatal|failed|error|ERROR|panic|Unable|backend|dial|connect|timeout|401|403|404|500|503" "$latest" | tail -n 80; fi'
+    ;;
   *)
     echo "::error::unsupported production operation" >&2
     exit 2

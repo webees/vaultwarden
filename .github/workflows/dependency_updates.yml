@@ -28,6 +28,7 @@ on:
           - verify-production
           - restore-test
           - backup
+          - diagnostics
   schedule:
     - cron: '41 */2 * * *'
 
