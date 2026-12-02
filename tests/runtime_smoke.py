@@ -401,13 +401,15 @@ PATH="/tmp/stub:$PATH" BACKUP_MAX_AGE=7200 \
     /restic.sh check-freshness >/tmp/freshness-uptime.log 2>&1 || rc=$?
 [ "$rc" -eq 2 ]
 grep -Fq 'Cannot determine the instance age' /tmp/freshness-uptime.log
-grep -qx 'state=failed' /data/backup-status.txt
+printf 'state=failed\nupdated_at=1\nlast_success=%s\nmessage=Restore drill failed\n' "$(date -u +%s)" >/data/backup-status.txt; chown vaultwarden:vaultwarden /data/backup-status.txt; rm /tmp/stub/cut
+PATH="/tmp/stub:$PATH" /restic.sh check-freshness >/tmp/freshness-failed.log 2>&1
+grep -Fq 'Last successful backup was' /tmp/freshness-failed.log
 """
     expect_shell(
         image,
         script,
-        "an unreadable or malformed instance age fails the freshness guard",
-        "an unreadable or malformed instance age was treated as a new volume",
+        "fresh backup evidence survives a later isolated drill failure",
+        "a failed drill or unreadable instance age invalidated freshness incorrectly",
     )
 
 
