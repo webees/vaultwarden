@@ -181,6 +181,13 @@ timed() {
 }
 
 clear_stale_locks() { run "Clear stale repository locks" "$QUICK_TIMEOUT" restic unlock; }
+repository_access() {
+    local out rc; out="$(set -o pipefail; timed "$QUICK_TIMEOUT" restic cat config 2>&1 >/dev/null | tail -c "$MAX_LOG_BYTES")" && return 0 || rc=${PIPESTATUS[0]}
+    [ "$rc" -eq 10 ] && { [ "${1:-true}" = true ] || { log echo "Repository is not initialized"; exit 2; }; log echo "Repository not initialized, initializing..."; run "Repo init" "$QUICK_TIMEOUT" restic init; return; }
+    [[ "$(printf '%s' "$out" | LC_ALL=C tr '[:upper:]' '[:lower:]')" == *"repository is already locked"* ]] || { CURRENT_STEP="Repository access"; log echo "Repository access FAIL"; [ -z "$out" ] || log redact "$out"; exit 2; }
+    log echo "Repository has a stale lock, unlocking"; clear_stale_locks
+    run "Repository access" "$QUICK_TIMEOUT" restic cat config
+}
 
 backup_is_running() {
     is_regular_file "$LOG_DIR/backup.lock" || return 2
@@ -267,9 +274,8 @@ allocate_restore_workspace() {
 }
 
 require_restore_space() {
-    local snapshot="$1" parent="${TMPDIR:-/tmp}" stats needed free
+    local snapshot="$1" parent="${TMPDIR:-/tmp}" stats needed free; repository_access false
     [ -n "$parent" ] && [ -d "$parent" ] || parent=/tmp
-    clear_stale_locks
     if ! stats="$(timed "$QUICK_TIMEOUT" restic stats --json -- "$snapshot" 2>&1 | tail -c "$MAX_LOG_BYTES")"; then
         log echo "Unable to size snapshot ${snapshot}"; [ -z "$stats" ] || log redact "$stats"; exit 2
     fi
@@ -345,13 +351,7 @@ backup() {
     if ! exec 9>"$LOG_DIR/backup.lock"; then echo "Cannot create ${LOG_DIR}/backup.lock" >&2; CURRENT_STEP="Cannot create backup lock"; exit 2; fi
     if ! flock -n 9; then log echo "Another backup is already running, skipping this run"; exit 3; fi
     if ! write_status running "Backup started"; then echo "Cannot record backup start state" >&2; CURRENT_STEP="Cannot record backup start state"; exit 2; fi
-    timed "$QUICK_TIMEOUT" restic cat config >/dev/null 2>&1 && rc=0 || rc=$?
-    case "${rc:-1}" in
-        0) ;;
-        10) log echo "Repository not initialized, initializing..."; run "Repo init" "$QUICK_TIMEOUT" restic init ;;
-        *) run "Repository access" "$QUICK_TIMEOUT" restic cat config ;;
-    esac
-    clear_stale_locks
+    repository_access
     run "SQLite backup" "$QUICK_TIMEOUT" sqlite3 "$DATA/db.sqlite3" ".backup $DATA/backup.bak"
     sqlite_integrity_check "SQLite check" "$DATA/backup.bak"
     local excludes=(--exclude="$DATA/db.sqlite3" --exclude="$DATA/db.sqlite3-journal" --exclude="$DATA/db.sqlite3-shm" --exclude="$DATA/db.sqlite3-wal" --exclude="$DATA/icon_cache" --exclude="$DATA/backup-status.txt")
@@ -372,7 +372,7 @@ backup() {
 restore() {
     [ -n "${1:-}" ] || { echo "Usage: $0 restore <snapshot-id>"; exit 1; }
     [ "${RESTORE_CONFIRM:-}" = yes ] || { echo "Refusing to overwrite /data without RESTORE_CONFIRM=yes" >&2; echo "Run 'restore-test' to verify a snapshot first, or confirm the in-place restore on purpose." >&2; exit 2; }
-    clear_stale_locks
+    repository_access false
     run "Restore snapshot $1" "$LONG_TIMEOUT" restic restore --target / -- "$1"
     log echo "The live db.* files are not in the snapshot; the consistent copy is /data/backup.bak."
     log echo "To finish: 'touch /data/restore-pending', then restart the machine; the entrypoint swaps backup.bak in before Vaultwarden starts."
@@ -426,7 +426,7 @@ restore_test() {
 
 verify() {
     trap 'rc=$?; if [ "${rc:-0}" -ne 0 ]; then write_guard_status failed "Repository verification failed (exit ${rc})" || :; notify_rare "Repository verification failed" || :; heartbeat fail; fi' EXIT
-    clear_stale_locks
+    repository_access false
     run "Repository data verification" "$LONG_TIMEOUT" restic check --read-data-subset="${VERIFY_SUBSET:-10%}" --retry-lock="${VERIFY_RETRY_LOCK:-10m}"
     heartbeat ok
 }
@@ -514,7 +514,7 @@ case "$COMMAND" in
     notify-test) notify_test ;;
     restore) restore "${2:-}" ;;
     restore-test) restore_test "${2:-}" ;;
-    snapshots) clear_stale_locks; run_command true "Snapshot list" "$QUICK_TIMEOUT" restic snapshots ;;
+    snapshots) repository_access false; run_command true "Snapshot list" "$QUICK_TIMEOUT" restic snapshots ;;
     verify) verify ;;
     *) echo "Usage: $0 {backup|check-freshness|check-disk|notify-test|restore <id>|restore-test [id]|snapshots|verify}"; exit 1 ;;
 esac
