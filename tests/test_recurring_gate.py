@@ -32,46 +32,16 @@ RECURRING_GOAL_GATE_CLAUSES = (
 )
 
 CLASS_EVIDENCE = {
-    "Bounded Diagnostics": (
-        "scripts/container/restic.sh:trim_logs",
-        "tests/runtime_smoke.py:check_post_backup_trim_failure",
-    ),
-    "Outbound Network Bounds": (
-        "scripts/ci/dependencies.sh:gh_api",
-        "tests/test_repository_contracts.py:test_missing_timeout_fails_closed_and_mutation_control_catches_fallback",
-    ),
-    "One Address Policy": (
-        "scripts/container/entrypoint/config.sh:valid_dns_name",
-        "tests/test_address_audit.py:test_negative_control_detects_a_disabled_numeric_host_guard",
-    ),
-    "Restore Isolation": (
-        "scripts/container/restic.sh:restore_test",
-        "tests/runtime_smoke.py:check_snapshot_argument_boundaries",
-    ),
-    "State And Process Supervision": (
-        "scripts/container/restic.sh:write_status",
-        "tests/test_recurring_gate.py:test_state_write_mutation_allows_previous_marker_loss",
-    ),
-    "Runtime Harness Lifecycle": (
-        "tests/runtime_smoke.py:expect_shell",
-        "tests/test_recurring_gate.py:test_runtime_lifecycle_mutation_accepts_missing_pass_marker",
-    ),
-    "Cloudflare Ranges": (
-        "scripts/ci/cloudflare_ranges.py:sync_ranges",
-        "tests/test_recurring_gate.py:test_cloudflare_truncation_mutation_allows_unsafe_update",
-    ),
-    "Privacy And Public History": (
-        "tests/test_recurring_gate.py:scan_for_sensitive_data",
-        "tests/test_recurring_gate.py:test_privacy_mutation_detects_planted_identifier",
-    ),
-    "Script Boundary": (
-        "tests/test_repository_contracts.py:script_boundary_errors",
-        "tests/test_repository_contracts.py:test_script_boundary_mutation_detects_ci_copy",
-    ),
-    "Simplification Rule": (
-        "tests/test_recurring_gate.py:assert_recurrence_contract",
-        "tests/test_recurring_gate.py:test_contract_mutation_removes_authoritative_field",
-    ),
+    "Bounded Diagnostics": ("scripts/container/restic.sh:trim_logs", "tests/runtime_smoke.py:check_post_backup_trim_failure"),
+    "Outbound Network Bounds": ("scripts/ci/dependencies.sh:gh_api", "tests/test_repository_contracts.py:test_missing_timeout_fails_closed_and_mutation_control_catches_fallback"),
+    "One Address Policy": ("scripts/container/entrypoint/config.sh:valid_dns_name", "tests/test_address_audit.py:test_negative_control_detects_a_disabled_numeric_host_guard"),
+    "Restore Isolation": ("scripts/container/restic.sh:restore_test", "tests/runtime_smoke.py:check_snapshot_argument_boundaries"),
+    "State And Process Supervision": ("scripts/container/restic.sh:write_status", "tests/test_recurring_gate.py:test_state_write_mutation_allows_previous_marker_loss"),
+    "Runtime Harness Lifecycle": ("tests/runtime_smoke.py:expect_shell", "tests/test_recurring_gate.py:test_runtime_lifecycle_mutation_accepts_missing_pass_marker"),
+    "Cloudflare Ranges": ("scripts/ci/cloudflare_ranges.py:sync_ranges", "tests/test_recurring_gate.py:test_cloudflare_truncation_mutation_allows_unsafe_update"),
+    "Privacy And Public History": ("tests/test_recurring_gate.py:scan_for_sensitive_data", "tests/test_recurring_gate.py:test_privacy_mutation_detects_planted_identifier"),
+    "Script Boundary": ("tests/test_repository_contracts.py:script_boundary_errors", "tests/test_repository_contracts.py:test_script_boundary_mutation_detects_ci_copy"),
+    "Simplification Rule": ("tests/test_recurring_gate.py:assert_recurrence_contract", "tests/test_recurring_gate.py:test_contract_mutation_removes_authoritative_field"),
 }
 
 SENSITIVE_PATTERNS = (
@@ -153,6 +123,46 @@ class RecurringContractTest(unittest.TestCase):
 
 
 class RecurringMutationTest(unittest.TestCase):
+    def test_repository_access_recovers_only_from_explicit_lock(self) -> None:
+        source = RESTIC.read_text(encoding="utf-8")
+        functions = "".join(extract_shell_function(source, name) for name in ("clear_stale_locks", "repository_access"))
+        harness = r'''set -uo pipefail
+QUICK_TIMEOUT=5; MAX_LOG_BYTES=4096
+log() { "$@"; }
+redact() { :; }
+timed() { shift; "$@"; }
+run() { local label="$1"; shift 2; "$@"; local rc=$?; [ "$rc" -eq 0 ] || exit "$rc"; }
+restic() {
+    local calls; printf '%s\n' "$*" >>"$TRACE"
+    case "$*" in "cat config")
+            calls="$(grep -c '^cat config$' "$TRACE" || :)"
+            case "$MODE:$calls" in
+                uninitialized_init:1|uninitialized_read:1) return 10 ;;
+                lock_once:2|unlock_failure:2) return 0 ;;
+                lock_persist:*|lock_once:1|unlock_failure:1) echo "repository is already locked" >&2; return 1 ;;
+                *) echo "network unavailable" >&2; return 1 ;;
+            esac ;;
+        unlock) [ "$MODE" != unlock_failure ] || return 7 ;;
+        init) return 0 ;;
+    esac
+}
+''' + functions + '\nrepository_access "$ALLOW_INIT"'
+        cases = (
+            ("lock_once", "", 0, ("cat config", "unlock", "cat config")),
+            ("repository_error", "", 2, ("cat config",)),
+            ("unlock_failure", "", 7, ("cat config", "unlock")),
+            ("lock_persist", "", 1, ("cat config", "unlock", "cat config")),
+            ("uninitialized_init", "true", 0, ("cat config", "init")),
+            ("uninitialized_read", "false", 2, ("cat config",)),
+        )
+        for mode, allow_init, expected, calls in cases:
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory(prefix="recurring-lock-", dir="/tmp") as temporary:
+                trace = Path(temporary) / "calls"
+                result = subprocess.run(["/bin/bash", "-c", harness], env={**os.environ, "MODE": mode, "ALLOW_INIT": allow_init, "TRACE": str(trace)},
+                                        capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(tuple(trace.read_text(encoding="utf-8").splitlines()), calls)
+
     def test_state_write_mutation_allows_previous_marker_loss(self) -> None:
         function = extract_shell_function(RESTIC.read_text(encoding="utf-8"), "write_status")
         guarded = '    if ! [ -d "$STATUS_FILE" ] && printf \'%s\' "$body" > "$tmp" && mv "$tmp" "$STATUS_FILE"; then'
@@ -170,10 +180,7 @@ class RecurringMutationTest(unittest.TestCase):
             env = os.environ.copy()
             env["PATH"] = f"{binary}:{env['PATH']}"
 
-            for label, body, expected_status in (
-                ("guarded", function, 1),
-                ("mutated", function.replace(guarded, unguarded, 1), 0),
-            ):
+            for label, body, expected_status in (("guarded", function, 1), ("mutated", function.replace(guarded, unguarded, 1), 0)):
                 status.write_text(previous, encoding="utf-8")
                 result = subprocess.run(
                     [
@@ -199,11 +206,8 @@ class RecurringMutationTest(unittest.TestCase):
         exec(compile(source.replace(*replacement), str(RUNTIME), "exec"), namespace)
         suite = mock.Mock()
         namespace["suite"] = suite
-        namespace["docker"] = mock.Mock(
-            return_value=subprocess.CompletedProcess(
-                [], 0, "__runtime_smoke_started__\n__runtime_smoke_ended__=0\n", ""
-            )
-        )
+        namespace["docker"] = mock.Mock(return_value=subprocess.CompletedProcess(
+            [], 0, "__runtime_smoke_started__\n__runtime_smoke_ended__=0\n", ""))
         with mock.patch("sys.stderr", io.StringIO()):
             namespace["expect_shell"]("image", "true", "accepted", "rejected")
         suite.ok.assert_called_once_with("accepted")
@@ -227,11 +231,8 @@ class RecurringMutationTest(unittest.TestCase):
                 cloudflare_ranges.sync_ranges(path, "\n".join(ipv4_values[:9]) + "\n", "\n".join(ipv6_values) + "\n")
             self.assertEqual(path.read_bytes(), before)
 
-            mutated = load_mutated_module(
-                CLOUDFLARE,
-                (("    if len(ipv4) < MIN_IPV4_RANGES:\n", "    if False and len(ipv4) < MIN_IPV4_RANGES:\n"),),
-                root,
-            )
+            mutated = load_mutated_module(CLOUDFLARE, ((
+                "    if len(ipv4) < MIN_IPV4_RANGES:\n", "    if False and len(ipv4) < MIN_IPV4_RANGES:\n"),), root)
             result = mutated.sync_ranges(path, "\n".join(ipv4_values[:9]) + "\n", "\n".join(ipv6_values) + "\n")
             self.assertTrue(result.changed)
             self.assertEqual(result.ipv4_count, 9)
@@ -240,13 +241,9 @@ class RecurringMutationTest(unittest.TestCase):
     def test_privacy_mutation_detects_planted_identifier(self) -> None:
         self.assertEqual(scan_for_sensitive_data("safe documentation value"), [])
         self.assertEqual(scan_for_sensitive_data("xv" + "x-leak"), ["legacy application prefix"])
-        history = "\n".join(
-            subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=True).stdout
-            for command in (
-                ["git", "log", "--all", "--format=%B"],
-                ["git", "log", "--all", "-p", "--", ".", ":(exclude).github"],
-            )
-        )
+        history = "\n".join(subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=True).stdout
+                            for command in (["git", "log", "--all", "--format=%B"],
+                                            ["git", "log", "--all", "-p", "--", ".", ":(exclude).github"]))
         self.assertEqual(scan_for_sensitive_data(history), [])
 
 

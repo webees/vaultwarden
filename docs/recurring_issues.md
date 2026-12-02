@@ -73,15 +73,15 @@ Regression gate: isolated restore, corrupt output, symlink, missing file, sideca
 
 History: stale locks, marker ambiguity, and service recovery were repeatedly repaired in `0ab38a6`, `5f289fc`, `ff5c7d9`, `c6a0a3c`, `8a4ab80`, and `d4cd093` through `9fda30f`.
 
-Final decision: missing, unreadable, oversized, non-regular, stale, and in-flight backup states are distinct. Status writes are atomic or fail without truncating the previous marker. Only the process holding the backup lock may publish `running`. Caddy and Supercronic restart after failure; Vaultwarden exit stops the container so Fly owns machine recovery.
+Final decision: missing, unreadable, oversized, non-regular, stale, and in-flight backup states are distinct. Status writes are atomic or fail without truncating the previous marker. Only the process holding the backup lock may publish `running`. Repository probes are timeout-bounded; only an explicit Restic lock error may trigger one safe stale-lock removal and one retry, while all other failures remain fail-closed. Caddy and Supercronic restart after failure; Vaultwarden exit stops the container so Fly owns machine recovery.
 
 Publication history: manual run `40985898001` was canceled after the timestamp image had been pushed. It exposed that `latest` was published by the build step before runtime verification, leaving the mutable tag on an unverified image. Final decision: push only the timestamp manifest first; after package, manifest, and runtime checks pass, promote that exact index to `latest` and verify both the index and amd64 digests. A canceled or failed build must leave `latest` unchanged.
 
-Authority: `scripts/container/restic.sh:write_status`, `scripts/container/services.sh:supervise`, and `.github/workflows/build_and_deploy.yml:Promote the verified image to latest`.
+Authority: `scripts/container/restic.sh:write_status`, `scripts/container/restic.sh:repository_access`, `scripts/container/services.sh:supervise`, and `.github/workflows/build_and_deploy.yml:Promote the verified image to latest`.
 
-Mutation control: `tests/test_recurring_gate.py:test_state_write_mutation_allows_previous_marker_loss` and `tests/test_repository_contracts.py:test_latest_is_promoted_only_after_runtime_verification`.
+Mutation control: `tests/test_recurring_gate.py:test_state_write_mutation_allows_previous_marker_loss`, `tests/test_recurring_gate.py:test_repository_access_recovers_only_from_explicit_lock`, and `tests/test_repository_contracts.py:test_latest_is_promoted_only_after_runtime_verification`.
 
-Regression gate: lock creation failure, unknown state, stale running marker, status write failure without marker corruption, forced Caddy restart, forced scheduler restart, and Vaultwarden exit are executable runtime cases. A mutation that restores the in-place status-write fallback must fail the repository contract. The build metadata may not tag `latest`; promotion must run only after runtime smoke and must reject a mismatched index or amd64 digest.
+Regression gate: explicit Restic lock recovery, non-lock failure without unlock, unlock failure, persistent lock failure, lock creation failure, unknown state, stale running marker, status write failure without marker corruption, forced Caddy restart, forced scheduler restart, and Vaultwarden exit are executable cases. A mutation that restores the in-place status-write fallback must fail the repository contract. The build metadata may not tag `latest`; promotion must run only after runtime smoke and must reject a mismatched index or amd64 digest.
 
 ## Runtime Harness Lifecycle
 
