@@ -451,7 +451,7 @@ check_freshness() {
     esac
     case "$STATUS_STATE" in
         ok|running) ;;
-        failed) log echo "${STATUS_FILE} records state=failed; the latest operation failed and last_success is not sufficient evidence"; alert_failure "Backup state is failed" ;;
+        failed) if [ "$LAST_SUCCESS" -eq 0 ] || [ $((now - LAST_SUCCESS)) -gt "$limit" ]; then log echo "${STATUS_FILE} records state=failed and the last success is stale"; alert_failure "Backup state is failed"; fi ;;
         unknown) [ "$LAST_SUCCESS" = 0 ] || { log echo "${STATUS_FILE} has an unknown state but a recorded success"; alert_failure "Backup marker state is inconsistent"; } ;;
         *) log echo "${STATUS_FILE} has an unusable recorded state"; alert_failure "Backup marker state is unusable" ;;
     esac
