@@ -36,7 +36,7 @@ CLASS_EVIDENCE = {
     "Outbound Network Bounds": ("scripts/ci/dependencies.sh:gh_api", "tests/test_repository_contracts.py:test_missing_timeout_fails_closed_and_mutation_control_catches_fallback"),
     "One Address Policy": ("scripts/container/entrypoint/config.sh:valid_dns_name", "tests/test_address_audit.py:test_negative_control_detects_a_disabled_numeric_host_guard"),
     "Restore Isolation": ("scripts/container/restic.sh:restore_test", "tests/runtime_smoke.py:check_snapshot_argument_boundaries"),
-    "State And Process Supervision": ("scripts/container/restic.sh:write_status", "tests/test_recurring_gate.py:test_state_write_mutation_allows_previous_marker_loss"),
+    "State And Process Supervision": ("scripts/container/restic.sh:repository_access", "tests/test_recurring_gate.py:test_repository_access_recovers_only_from_explicit_lock"),
     "Runtime Harness Lifecycle": ("tests/runtime_smoke.py:expect_shell", "tests/test_recurring_gate.py:test_runtime_lifecycle_mutation_accepts_missing_pass_marker"),
     "Cloudflare Ranges": ("scripts/ci/cloudflare_ranges.py:sync_ranges", "tests/test_recurring_gate.py:test_cloudflare_truncation_mutation_allows_unsafe_update"),
     "Privacy And Public History": ("tests/test_recurring_gate.py:scan_for_sensitive_data", "tests/test_recurring_gate.py:test_privacy_mutation_detects_planted_identifier"),
