@@ -462,7 +462,7 @@ mkdir -p /tmp/stub; cat >/tmp/stub/restic <<'EOF'
 printf '%s\n' "$*" >>/tmp/restic-args
 case "$1" in
     stats) printf '{"total_size":1024}\n' ;;
-    snapshots) printf '%s\n' '[{"id":"0123456789abcdef","short_id":"01234567"}]' ;;
+    snapshots) printf '%s\n' '[{"short_id":"01234567","id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]' ;;
 esac
 exit 0
 EOF
@@ -470,15 +470,15 @@ chmod +x /tmp/stub/restic
 rm -f /tmp/restic-args
 RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo RESTORE_CONFIRM=yes \
     PATH="/tmp/stub:$PATH" /restic.sh restore 01234567 >/tmp/restore-arg.log 2>&1
-grep -Fq 'restore --target / -- 0123456789abcdef' /tmp/restic-args
+grep -Fq 'restore --target / -- 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' /tmp/restic-args
 
 rc=0
 RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo \
     PATH="/tmp/stub:$PATH" /restic.sh restore-test 01234567 \
     >/tmp/restore-test-arg.log 2>&1 || rc=$?
 [ "$rc" -eq 2 ]
-grep -Fq 'stats --json -- 0123456789abcdef' /tmp/restic-args
-grep -Eq '^restore --target /tmp/restic-restore\..* -- 0123456789abcdef$' /tmp/restic-args
+grep -Fq 'stats --json -- 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' /tmp/restic-args
+grep -Eq '^restore --target /tmp/restic-restore\..* -- 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$' /tmp/restic-args
 rc=0
 RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo \
     PATH="/tmp/stub:$PATH" /restic.sh restore-test deadbeef \
@@ -497,7 +497,7 @@ RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo \
     PATH="/tmp/stub:$PATH" /tmp/restic-live-target.sh restore-test 01234567 \
     >/tmp/restore-isolation-mutation.log 2>&1 || rc=$?
 [ "$rc" -eq 2 ]
-grep -Fxq 'restore --target /data -- 0123456789abcdef' /tmp/restic-args
+grep -Fxq 'restore --target /data -- 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' /tmp/restic-args
 """
     expect_shell(
         image,
