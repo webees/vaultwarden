@@ -462,7 +462,7 @@ mkdir -p /tmp/stub; cat >/tmp/stub/restic <<'EOF'
 printf '%s\n' "$*" >>/tmp/restic-args
 case "$1" in
     stats) printf '{"total_size":1024}\n' ;;
-    snapshots) printf '%s\n' '[{"id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","short_id":"01234567"}]' ;;
+    snapshots) printf '%s\n' '[{"short_id":"01234567","id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]' ;;
 esac
 exit 0
 EOF
