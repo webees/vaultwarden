@@ -285,8 +285,8 @@ require_restore_space() {
 
 resolve_snapshot() {
     local requested="${1:-latest}" id
-    if [ "$requested" = latest ]; then printf '%s\n' "$requested"; return; fi
-    id="$(restic snapshots --json | tr '{' '\n' | sed -n 's/.*"id":"\([0-9a-f]*\)".*"short_id":"\([^"]*\)".*/\2 \1/p' | awk -v p="$requested" '$1==p {print $2; found=1; exit} END {exit !found}')" \
+    [ "$requested" = latest ] && { printf '%s\n' "$requested"; return; }
+    id="$(set -o pipefail; restic snapshots --json | sed 's/},{/}\n{/g' | awk -F'"' -v p="$requested" '{for(i=1;i<NF;i++){if($i=="id")x=$(i+2);if($i=="short_id")s=$(i+2)}if(s==p&&length(x)==64&&x~/^[0-9a-fA-F]+$/){print x;hit++}}END{exit hit==1?0:1}')" \
         || { log echo "Unable to resolve snapshot ${requested}"; exit 2; }
     [ -n "$id" ] || { log echo "Snapshot ${requested} is not present in the repository"; exit 2; }
     printf '%s\n' "$id"
