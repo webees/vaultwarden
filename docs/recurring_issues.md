@@ -61,7 +61,7 @@ Regression gate: every entry point, an accepted name containing a numeric label,
 
 History: restore safety required repeated fixes in `35f6371`, `d33b662`, `9097c10`, `04ce17f`, `360f8c6`, `5be475a`, `acaad01`, and `eba14c9`. The recurring causes were symlinks, SQLite sidecars, partial swaps, and treating a successful command exit as a valid restore.
 
-Final decision: restore drills use a size-checked scratch directory and a Vaultwarden process bound only to loopback; they never modify production `/data`. In-place restore requires explicit confirmation, rejects non-regular paths and symlinks, validates database output exactly, and copies into a reserved staging path before the atomic replacement.
+Final decision: snapshot arguments are resolved to the current full ID before restore; a missing prefix fails closed. Restore drills use a size-checked scratch directory and a Vaultwarden process bound only to loopback; they never modify production `/data`. In-place restore requires explicit confirmation, rejects non-regular paths and symlinks, validates database output exactly, and copies into a reserved staging path before the atomic replacement.
 
 Authority: `scripts/container/restic.sh:restore_test` and its isolated restore target.
 
