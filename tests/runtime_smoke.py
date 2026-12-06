@@ -112,9 +112,7 @@ def expect_shell(image: str, script: str, success: str, failure: str) -> None:
         "",
     ))
     for _ in range(attempts):
-        result = docker(
-            "run", "--rm", "--entrypoint", "sh", image, "-c", wrapped, check=False
-        )
+        result = docker("run", "--rm", "--entrypoint", "sh", image, "-c", wrapped, check=False)
         output = combined(result)
         status_match = re.search(rf"^{re.escape(ended)}([0-9]+)$", output, re.MULTILINE)
         passed_match = re.search(rf"^{re.escape(passed)}$", output, re.MULTILINE)
@@ -459,37 +457,35 @@ def check_snapshot_argument_boundaries(image: str) -> None:
     script = r"""
 set -eu
 chown -R vaultwarden:vaultwarden /data
-mkdir -p /tmp/stub
-cat >/tmp/stub/restic <<'EOF'
+mkdir -p /tmp/stub; cat >/tmp/stub/restic <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>/tmp/restic-args
 case "$1" in
     stats) printf '{"total_size":1024}\n' ;;
+    snapshots) printf '%s\n' '[{"id":"0123456789abcdef","short_id":"01234567"}]' ;;
 esac
 exit 0
 EOF
 chmod +x /tmp/stub/restic
 rm -f /tmp/restic-args
 RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo RESTORE_CONFIRM=yes \
-    PATH="/tmp/stub:$PATH" /restic.sh restore --help >/tmp/restore-arg.log 2>&1
-if ! grep -Fq 'restore --target / -- --help' /tmp/restic-args; then
-    cat /tmp/restic-args /tmp/restore-arg.log >&2
-    exit 1
-fi
+    PATH="/tmp/stub:$PATH" /restic.sh restore 01234567 >/tmp/restore-arg.log 2>&1
+grep -Fq 'restore --target / -- 0123456789abcdef' /tmp/restic-args
 
 rc=0
 RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo \
-    PATH="/tmp/stub:$PATH" /restic.sh restore-test --help \
+    PATH="/tmp/stub:$PATH" /restic.sh restore-test 01234567 \
     >/tmp/restore-test-arg.log 2>&1 || rc=$?
 [ "$rc" -eq 2 ]
-if ! grep -Fq 'stats --json -- --help' /tmp/restic-args; then
-    cat /tmp/restic-args /tmp/restore-test-arg.log >&2
-    exit 1
-fi
-if ! grep -Eq '^restore --target /tmp/restic-restore\..* -- --help$' /tmp/restic-args; then
-    cat /tmp/restic-args /tmp/restore-test-arg.log >&2
-    exit 1
-fi
+grep -Fq 'stats --json -- 0123456789abcdef' /tmp/restic-args
+grep -Eq '^restore --target /tmp/restic-restore\..* -- 0123456789abcdef$' /tmp/restic-args
+rc=0
+RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo \
+    PATH="/tmp/stub:$PATH" /restic.sh restore-test deadbeef \
+    >/tmp/restore-test-stale.log 2>&1 || rc=$?
+[ "$rc" -eq 2 ]
+grep -Fq 'Snapshot deadbeef is not present' /tmp/restore-test-stale.log
+! grep -Fq 'restic-restore.' /tmp/restic-args
 
 # Removing the isolated target must send the same restore into live data.
 sed 's|target="$RESTORE_TMP_DIR"|target=/data|' /restic.sh >/tmp/restic-live-target.sh
@@ -498,10 +494,10 @@ chmod +x /tmp/restic-live-target.sh
 rm -f /tmp/restic-args
 rc=0
 RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo \
-    PATH="/tmp/stub:$PATH" /tmp/restic-live-target.sh restore-test --help \
+    PATH="/tmp/stub:$PATH" /tmp/restic-live-target.sh restore-test 01234567 \
     >/tmp/restore-isolation-mutation.log 2>&1 || rc=$?
 [ "$rc" -eq 2 ]
-grep -Fxq 'restore --target /data -- --help' /tmp/restic-args
+grep -Fxq 'restore --target /data -- 0123456789abcdef' /tmp/restic-args
 """
     expect_shell(
         image,

@@ -143,11 +143,7 @@ heartbeat() {
 die() { log echo "$1"; exit 2; }
 alert_failure() { send_telegram "$1" || :; heartbeat fail; exit 2; }
 
-guard_failure() {
-    local state_message="$1" alert="$2" preserve="${3:-true}"
-    if [ "$preserve" = true ]; then write_guard_status failed "$state_message" || :; else write_status failed "$state_message" || :; fi
-    alert_failure "$alert"
-}
+guard_failure() { if [ "${3:-true}" = true ]; then write_guard_status failed "$1"; else write_status failed "$1"; fi; alert_failure "$2"; }
 
 require_bounded_int() {
     local name="$1" value="${2:-}" maximum="$3"
@@ -163,14 +159,11 @@ stop_process_group() {
     kill -TERM -"$pid" 2>/dev/null || return 0
     while kill -0 -"$pid" 2>/dev/null; do
         if [ "$attempt" -ge 10 ]; then kill -KILL -"$pid" 2>/dev/null || :; sleep 0.1; break; fi
-        sleep 0.1
-        attempt=$((attempt + 1))
+        sleep 0.1; attempt=$((attempt + 1))
     done
 }
 
-timed() {
-    local seconds="$1" pid rc
-    shift
+timed() { local seconds="$1" pid rc; shift
     (
         exec 9>&-
         setsid timeout -k 30 "$seconds" "$@" & pid=$!
@@ -265,7 +258,7 @@ cleanup_restore_tmp() {
 
 allocate_restore_workspace() {
     local parent="${TMPDIR:-/tmp}"
-    [ -n "$parent" ] && [ -d "$parent" ] || parent=/tmp
+    [ -d "$parent" ] || parent=/tmp
     RESTORE_TMP_DIR="$(mktemp -d "$parent/restic-restore.XXXXXX")" || die "Unable to create restore scratch directory"
     RESTORE_BOOT_LOG="$(mktemp "$parent/restic-boot.XXXXXX")" || die "Unable to create restore scratch file"
     RESTORE_BOOT_PIPE="$RESTORE_TMP_DIR/restore-boot.fifo"
@@ -274,20 +267,29 @@ allocate_restore_workspace() {
 }
 
 require_restore_space() {
-    local snapshot="$1" parent="${TMPDIR:-/tmp}" stats needed free; repository_access false
-    [ -n "$parent" ] && [ -d "$parent" ] || parent=/tmp
+    local snapshot="$1" parent="${TMPDIR:-/tmp}" stats needed free
+    [ -d "$parent" ] || parent=/tmp
     if ! stats="$(timed "$QUICK_TIMEOUT" restic stats --json -- "$snapshot" 2>&1 | tail -c "$MAX_LOG_BYTES")"; then
-        log echo "Unable to size snapshot ${snapshot}"; [ -z "$stats" ] || log redact "$stats"; exit 2
+        log echo "Unable to size snapshot"; [ -z "$stats" ] || log redact "$stats"; exit 2
     fi
     needed="$(printf '%s\n' "$stats" | sed -n 's/.*"total_size": *\([0-9][0-9]*\).*/\1/p' | head -n 1)"
     if [[ ! "$needed" =~ ^(0|[1-9][0-9]*)$ ]] || [ "${#needed}" -gt 16 ]; then
-        log echo "Unable to size snapshot ${snapshot}"; [ -z "$stats" ] || log redact "$stats"; exit 2
+        log echo "Unable to size snapshot"; [ -z "$stats" ] || log redact "$stats"; exit 2
     fi
     if ! free="$(df -Pk "$parent" | awk 'NR == 2 {print $4}')" || [[ ! "$free" =~ ^[0-9]{1,15}$ ]]; then
         die "Unable to read free space for the restore drill"
     fi
     free=$((free * 1024)); needed=$((needed + needed / 5 + 67108864))
     if [ "$free" -lt "$needed" ]; then log echo "Not enough free space for the restore drill"; log echo "available=${free} required=${needed}"; exit 2; fi
+}
+
+resolve_snapshot() {
+    local requested="${1:-latest}" id
+    if [ "$requested" = latest ]; then printf '%s\n' "$requested"; return; fi
+    id="$(restic snapshots --json | tr '{' '\n' | sed -n 's/.*"id":"\([0-9a-f]*\)".*"short_id":"\([^"]*\)".*/\2 \1/p' | awk -v p="$requested" '$1==p {print $2; found=1; exit} END {exit !found}')" \
+        || { log echo "Unable to resolve snapshot ${requested}"; exit 2; }
+    [ -n "$id" ] || { log echo "Snapshot ${requested} is not present in the repository"; exit 2; }
+    printf '%s\n' "$id"
 }
 
 run_command() {
@@ -326,8 +328,7 @@ trim_logs() {
     local file size tmp total oldest failed=0
     find "$LOG_DIR" -maxdepth 1 -type f \( -name '*.log' -o -name '*.log.tmp.*' \) -mmin +600 ! -path "$LOG" -delete \
         || { echo "Warning: could not remove expired logs from ${LOG_DIR}" >&2; failed=1; }
-    for file in "$LOG_DIR"/*.log; do
-        [ -f "$file" ] || continue
+    for file in "$LOG_DIR"/*.log; do [ -f "$file" ] || continue
         if ! size="$(wc -c < "$file")"; then echo "Warning: cannot enforce the per-file log cap for ${file}" >&2; failed=1; continue; fi
         if [ "$size" -gt "$MAX_LOG_BYTES" ]; then
             tmp="${file}.tmp.$$"
@@ -370,10 +371,10 @@ backup() {
 }
 
 restore() {
-    [ -n "${1:-}" ] || { echo "Usage: $0 restore <snapshot-id>"; exit 1; }
+    local snapshot="${1:-}"; [ -n "$snapshot" ] || { echo "Usage: $0 restore <snapshot-id>"; exit 1; }
     [ "${RESTORE_CONFIRM:-}" = yes ] || { echo "Refusing to overwrite /data without RESTORE_CONFIRM=yes" >&2; echo "Run 'restore-test' to verify a snapshot first, or confirm the in-place restore on purpose." >&2; exit 2; }
     repository_access false
-    run "Restore snapshot $1" "$LONG_TIMEOUT" restic restore --target / -- "$1"
+    snapshot="$(resolve_snapshot "$snapshot")" || exit; run "Restore snapshot" "$LONG_TIMEOUT" restic restore --target / -- "$snapshot"
     log echo "The live db.* files are not in the snapshot; the consistent copy is /data/backup.bak."
     log echo "To finish: 'touch /data/restore-pending', then restart the machine; the entrypoint swaps backup.bak in before Vaultwarden starts."
 }
@@ -381,9 +382,8 @@ restore() {
 restore_test() {
     local snapshot="${1:-latest}" target boot_log table
     trap 'rc=$?; cleanup_restore_tmp; if [ "${rc:-0}" -ne 0 ]; then write_guard_status failed "Restore drill failed (exit ${rc})" || :; notify_rare "Restore drill failed" || :; heartbeat fail; fi' EXIT
-    allocate_restore_workspace
-    target="$RESTORE_TMP_DIR" boot_log="$RESTORE_BOOT_LOG"
-    require_restore_space "$snapshot"
+    repository_access false; snapshot="$(resolve_snapshot "$snapshot")" || exit
+    allocate_restore_workspace; target="$RESTORE_TMP_DIR" boot_log="$RESTORE_BOOT_LOG"; require_restore_space "$snapshot"
     run "Restore drill" "$LONG_TIMEOUT" restic restore --target "$target" -- "$snapshot"
     if ! [ -f "$target/data/backup.bak" ] || ! [ -f "$target/data/rsa_key.pem" ]; then
         log echo "Restore drill is missing expected files"
