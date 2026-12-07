@@ -73,7 +73,7 @@ opens or refreshes one protected PR, and verifies the live release, digest, mach
 Backup runs hourly at `:17`; freshness checks run at `:45`, disk checks at `:35`; verification runs at 03:30 and the restore drill at 04:15 on the first day of each month (`Asia/Shanghai`). SQLite `.backup` creates
 `/data/backup.bak`, then `PRAGMA integrity_check` validates it. Snapshots keep keys, attachments, and that consistent database copy; live SQLite files, `icon_cache`, status state, and the configured log directory are excluded.
 Retention is 24 hourly, 7 daily, 4 weekly, 3 monthly, and 3 yearly snapshots before prune. Every
-command is time-bounded, each run log is capped at 256 KiB, and the directory at 10 MiB; an unmaintainable cap refuses new work.
+command is time-bounded, each run log is capped at 256 KiB, and the directory at 10 MiB; logs older than 7 days are removed, and an unmaintainable cap refuses new work.
 
 ```bash
 fly ssh console --app "$FLY_APP" -C "/restic.sh {backup|snapshots|verify|restore-test|check-freshness|check-disk}"

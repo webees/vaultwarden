@@ -345,7 +345,7 @@ chmod 500 /data/restic-logs
 printf '%s\n' \
     '#!/bin/sh' \
     'case "$*" in' \
-    '    *api.telegram.org*) printf "telegram\n" >> /tmp/curl-calls; printf "%s\nHTTP_STATUS=200\n" "{\"ok\":true}" ;;' \
+    '    *api.telegram.org*) printf "%s\n" "$*" > /tmp/telegram-args; printf "telegram\n" >> /tmp/curl-calls; printf "%s\nHTTP_STATUS=200\n" "{\"ok\":true}" ;;' \
     '    *health.invalid*) printf "heartbeat\n" >> /tmp/curl-calls ;;' \
     'esac' > /tmp/stub/curl
 chmod +x /tmp/stub/curl
@@ -361,7 +361,7 @@ printf '%s\n' "$output" | grep -Fq 'Cannot create /data/restic-logs/backup.lock'
 if printf '%s\n' "$output" | grep -Fq 'Another backup is already running'; then
     exit 1
 fi
-[ "$(grep -c '^telegram$' /tmp/curl-calls)" -eq 1 ] || exit 1
+[ "$(grep -c '^telegram$' /tmp/curl-calls)" -eq 1 ] && grep -Fq 'Task Failed: Cannot create backup lock (exit 2)' /tmp/telegram-args || exit 1
 [ "$(grep -c '^heartbeat$' /tmp/curl-calls)" -eq 1 ] || exit 1
 sed -n 's/^message=//p' /data/backup-status.txt | grep -Fq 'Cannot create backup lock' || exit 1
 """
