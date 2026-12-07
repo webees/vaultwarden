@@ -305,7 +305,7 @@ run_command() {
         rm -f "$out_file" || log echo "Warning: cannot remove temporary command output"
         return 0
     fi
-    log echo FAIL
+    log echo FAIL; FAIL_EXIT="$rc"
     [ ! -s "$out_file" ] || { log echo "[output capped at ${MAX_LOG_BYTES} bytes]"; log redact "$(< "$out_file")"; }
     rm -f "$out_file" || log echo "Warning: cannot remove temporary command output"
     exit 2
@@ -348,7 +348,7 @@ trim_logs() {
 }
 
 backup() {
-    trap 'rc=$?; if [ "${rc:-0}" -ne 0 ] && [ "${rc:-0}" -ne 3 ]; then write_status failed "Task failed: ${CURRENT_STEP:-backup} (exit ${rc})" || :; send_telegram "Task Failed: ${CURRENT_STEP:-backup} (exit ${rc})" || :; heartbeat fail; fi' EXIT
+    trap 'rc=$?; if [ "${rc:-0}" -ne 0 ] && [ "${rc:-0}" -ne 3 ]; then write_status failed "Task failed: ${CURRENT_STEP:-backup} (exit ${FAIL_EXIT:-$rc})" || :; send_telegram "Task Failed: ${CURRENT_STEP:-backup} (exit ${FAIL_EXIT:-$rc})" || :; heartbeat fail; fi' EXIT
     if ! exec 9>"$LOG_DIR/backup.lock"; then echo "Cannot create ${LOG_DIR}/backup.lock" >&2; CURRENT_STEP="Cannot create backup lock"; exit 2; fi
     if ! flock -n 9; then log echo "Another backup is already running, skipping this run"; exit 3; fi
     if ! write_status running "Backup started"; then echo "Cannot record backup start state" >&2; CURRENT_STEP="Cannot record backup start state"; exit 2; fi
