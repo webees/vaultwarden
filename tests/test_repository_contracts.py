@@ -647,6 +647,8 @@ esac
         for section in ("Bounded Diagnostics", "Outbound Network Bounds", "Status writes are atomic or fail without truncating", "Runtime Harness Lifecycle", "Absence of a supported timeout command fails closed", "Documentation-only commits stay outside production builds", "Simplification Rule"): self.assertIn(section, decisions)
         self.assertNotIn('printf \'%s\' "$body" > "$STATUS_FILE"', restic)
         self.assertIn("refusing to create a new log", restic)
+        self.assertIn("-mmin +10080", restic)
+        self.assertIn('send_telegram "Task Failed: ${CURRENT_STEP:-backup} (exit ${FAIL_EXIT:-$rc})"', restic)
         self.assertIn("docs/recurring_issues.md", (ROOT / "README.md").read_text(encoding="utf-8"))
 
     def test_security_randomness_uses_operating_system_entropy(self) -> None:
