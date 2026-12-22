@@ -95,6 +95,18 @@ Mutation control: `tests/test_recurring_gate.py:test_runtime_lifecycle_mutation_
 
 Regression gate: interrupted-attempt recovery, immediate assertion failure, exhausted retry failure, and clean-exit marker loss are covered deterministically in `tests/test_repository_contracts.py`, followed by repeated execution of the affected runtime case.
 
+### Runtime Probe Configuration
+
+History: Validate run `50995911735` failed after the pinned base image advanced to Vaultwarden `1.38.0`. The upstream disabled admin page changed from `200` to `404`, while the smoke stack ran without `ADMIN_TOKEN` and asserted the old status.
+
+Final decision: runtime smoke probes must start the process with the same relevant configuration as production before asserting upstream behavior. The main smoke stack configures a fixed test-only admin token, and the authorized Cloudflare probe must return exactly `200`. Direct, forged-source, and missing-header probes must return `403`, and ordinary paths must remain `200`; broad non-403 checks are forbidden because they accept proxy failures.
+
+Authority: `tests/runtime_smoke.py:check_admin_access_boundary` and the main runtime stack environment.
+
+Mutation control: removing `ADMIN_TOKEN` from the main smoke stack makes `check_admin_access_boundary` fail with `via_cloudflare=404` on Vaultwarden `1.38.0`.
+
+Regression gate: runtime smoke must keep the configured admin path exact, preserve all three denial probes, and leave ordinary paths reachable after each upstream dependency update.
+
 ## Cloudflare Ranges
 
 History: ranges were hard-coded in `59ca5a6`, automated in `a911a74`, hardened in `748c7e8` and `93a1cb5`, and corrected for repository-relative execution in `f5738aa`.
