@@ -20,8 +20,9 @@ Do not optimize, score, merge, deploy, or claim completion while required eviden
 
 History: `5cd1219` lost the capture limit. `6751d9e` checked log maintenance only before backup.
 
-Final decision: cap output before capture and on disk. Replace logs atomically, count each file once
-and enforce retention before work and again before recording backup success. Keep the failing exit code.
+Final decision: cap output before capture and on disk. Separate simultaneous jobs by process ID.
+Check retention before work and before backup success. Bound the directory after short jobs.
+Replace logs atomically, count each file once and keep the failing exit code.
 
 Authority: `scripts/container/restic.sh:trim_logs`, `log` and `run_command`.
 

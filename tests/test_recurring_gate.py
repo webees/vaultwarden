@@ -125,7 +125,7 @@ class RecurringContractTest(unittest.TestCase):
 class RecurringMutationTest(unittest.TestCase):
     def test_repository_access_recovers_only_from_explicit_lock(self) -> None:
         source = RESTIC.read_text(encoding="utf-8")
-        functions = "".join(extract_shell_function(source, name) for name in ("clear_stale_locks", "repository_access"))
+        function = extract_shell_function(source, "repository_access")
         harness = r'''set -uo pipefail
 QUICK_TIMEOUT=5; MAX_LOG_BYTES=4096
 log() { printf '%s\n' "$1"; }
@@ -147,7 +147,7 @@ restic() {
         init) return 0 ;;
     esac
 }
-''' + functions + '\nrepository_access "$ALLOW_INIT"'
+''' + function + '\nrepository_access "$ALLOW_INIT"'
         cases = (
             ("lock_once", "", 0, ("cat config", "unlock", "cat config")),
             ("lock_code", "", 0, ("cat config", "unlock", "cat config")),

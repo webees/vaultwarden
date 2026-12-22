@@ -13,7 +13,7 @@ fi
 umask 077
 APP_NAME="${FLY_APP_NAME:-Vaultwarden}" DATA=/data
 LOG_DIR="${RESTIC_LOG_DIR:-/data/restic-logs}"
-LOG="$LOG_DIR/$(date +%Y%m%d_%H%M%S).log"
+LOG="$LOG_DIR/$(date +%Y%m%d_%H%M%S)_$$.log"
 STATUS_FILE=/data/backup-status.txt
 MAX_STATUS_BYTES=4096
 MAX_LOG_BYTES="${RESTIC_LOG_MAX_BYTES:-262144}"
@@ -143,7 +143,6 @@ timed() { local seconds="$1" pid rc; shift
     )
 }
 
-clear_stale_locks() { run "Clear stale repository locks" "$QUICK_TIMEOUT" restic unlock; }
 repository_access() {
     local out rc
     out="$(timed "$QUICK_TIMEOUT" restic cat config 2>&1 >/dev/null | tail -c "$MAX_LOG_BYTES")" && return 0
@@ -159,14 +158,14 @@ repository_access() {
         [ -z "$out" ] || log "$out"
         exit 2
     fi
-    clear_stale_locks
+    run "Clear stale repository locks" "$QUICK_TIMEOUT" restic unlock
     run "Repository access" "$QUICK_TIMEOUT" restic cat config
 }
 
 send_mail() {
     [ -z "${SMTP_TO:-}" ] && return 0
     local out rc
-    out="$(set -o pipefail; timeout 45 mail -a "Content-Type: text/plain; charset=UTF-8" -s "[$APP_NAME] $1" "$SMTP_TO" < "$LOG" 2>&1 | tail -c "$MAX_LOG_BYTES")"
+    out="$(timeout 45 mail -a "Content-Type: text/plain; charset=UTF-8" -s "[$APP_NAME] $1" "$SMTP_TO" < "$LOG" 2>&1 | tail -c "$MAX_LOG_BYTES")"
     rc=$?
     if [ "$rc" -eq 0 ]; then log_safe "Alert email sent"; return 0; fi
     log_safe "Alert email failed (exit ${rc})"; [ -z "$out" ] || log_safe "$out"
@@ -232,11 +231,10 @@ restic_value() {
 }
 
 require_restore_space() {
-    local needed free
+    local needed free paths=(/tmp)
     needed="$(restic_value stats "$1" "CASE WHEN json_type(body,'$.total_size')='integer' THEN body ->> 'total_size' END")" \
         || needed=
     [[ "$needed" =~ ^[1-9][0-9]{0,15}$ ]] || die "Unable to size snapshot"
-    local paths=(/tmp)
     [ "$COMMAND" != restore ] || paths+=(/data)
     free="$(df -Pk "${paths[@]}" | awk 'NR==2 || (NR>2 && $4<min) {min=$4} END {print min}')" || free=
     [[ "$free" =~ ^[0-9]{1,15}$ ]] || die "Unable to read free space for restore"
@@ -285,25 +283,28 @@ log_dir_size() {
 }
 
 trim_logs() {
-    local file size tmp total oldest failed=0
+    local file size tmp
     find "$LOG_DIR" -maxdepth 1 -type f \( -name '*.log' -o -name '*.log.tmp.*' \) -mmin +10080 ! -path "$LOG" -delete \
-        || { echo "Warning: could not remove expired logs from ${LOG_DIR}" >&2; failed=1; }
-    for file in "$LOG_DIR"/*.log; do [ -f "$file" ] || continue
-        if ! size="$(wc -c < "$file")"; then echo "Warning: cannot enforce the per-file log cap for ${file}" >&2; failed=1; continue; fi
-        if [ "$size" -gt "$MAX_LOG_BYTES" ]; then
-            tmp="${file}.tmp.$$"
-            if tail -c "$MAX_LOG_BYTES" "$file" > "$tmp" && mv "$tmp" "$file"; then :
-            else echo "Warning: cannot enforce the per-file log cap for ${file}" >&2; rm -f "$tmp"; failed=1; fi
-        fi
+        || { echo "Warning: could not remove expired logs from $LOG_DIR" >&2; return 1; }
+    for file in "$LOG_DIR"/*.log; do
+        [[ -f "$file" && ! -L "$file" ]] || continue
+        if ! size="$(wc -c < "$file")"; then echo "Warning: cannot enforce the per-file log cap for $file" >&2; return 1; fi
+        [ "$size" -gt "$MAX_LOG_BYTES" ] || continue
+        tmp="$(mktemp "$file.tmp.XXXXXX")" || return 1
+        if ! tail -c "$MAX_LOG_BYTES" "$file" > "$tmp" || ! mv "$tmp" "$file"; then rm -f "$tmp"; return 1; fi
     done
+    enforce_log_budget
+}
+
+enforce_log_budget() {
+    local total oldest
     if ! total="$(log_dir_size)"; then echo "Warning: cannot read ${LOG_DIR}; the log directory cap was not checked" >&2; return 1; fi
     while [ "$total" -gt "$MAX_LOG_DIR_BYTES" ]; do
         oldest="$(find "$LOG_DIR" -maxdepth 1 -type f \( -name '*.log' -o -name '*.log.tmp.*' \) ! -path "$LOG" -exec ls -1tr {} + 2>/dev/null | head -n 1)"
         if [ -z "$oldest" ] || ! rm -f "$oldest" || ! total="$(log_dir_size)"; then
-            echo "Warning: cannot trim ${LOG_DIR} to its byte cap" >&2; failed=1; break
+            echo "Warning: cannot trim $LOG_DIR to its byte cap" >&2; return 1
         fi
     done
-    if [ "$failed" -ne 0 ]; then echo "Warning: log maintenance could not enforce every retention or file-size limit in ${LOG_DIR}" >&2; return 1; fi
 }
 
 LOCK_HELD=false
@@ -368,7 +369,7 @@ backup() {
 
 RESTORE_TMP_DIR=""
 restore() {
-    local target path
+    local path
     if [ "$COMMAND" = restore ]; then
         [[ -n "$1" && "${RESTORE_CONFIRM:-}" = yes ]] || die "In-place restore needs a snapshot and RESTORE_CONFIRM=yes"
         lock_database
@@ -381,19 +382,18 @@ restore() {
     resolve_snapshot "${1:-latest}"
     require_restore_space "$SNAPSHOT"
     RESTORE_TMP_DIR="$(mktemp -d /tmp/restic-restore.XXXXXX)" || die "Unable to create restore scratch directory"
-    target="$RESTORE_TMP_DIR"
-    run "Restore snapshot" "$LONG_TIMEOUT" restic restore --target "$target" -- "$SNAPSHOT"
-    [[ -d "$target/data" && ! -L "$target/data" ]] || die "Snapshot is missing expected files"
-    is_regular_file "$target/data/rsa_key.pem" || die "Snapshot is missing expected files"
+    run "Restore snapshot" "$LONG_TIMEOUT" restic restore --target "$RESTORE_TMP_DIR" -- "$SNAPSHOT"
+    [[ -d "$RESTORE_TMP_DIR/data" && ! -L "$RESTORE_TMP_DIR/data" ]] || die "Snapshot is missing expected files"
+    is_regular_file "$RESTORE_TMP_DIR/data/rsa_key.pem" || die "Snapshot is missing expected files"
     for path in "${RESERVED[@]}"; do
-        [[ ! -e "$target$path" && ! -L "$target$path" ]] || die "Snapshot contains reserved runtime files"
+        [[ ! -e "$RESTORE_TMP_DIR$path" && ! -L "$RESTORE_TMP_DIR$path" ]] || die "Snapshot contains reserved runtime files"
     done
-    sqlite_integrity_check "Restore SQLite check" "$target/data/backup.bak"
+    sqlite_integrity_check "Restore SQLite check" "$RESTORE_TMP_DIR/data/backup.bak"
     if [ "$COMMAND" = restore-test ]; then
-        restore_test "$target"
+        restore_test "$RESTORE_TMP_DIR"
         return
     fi
-    run "Install restored data" "$LONG_TIMEOUT" cp -a "$target/data/." "$DATA/"
+    run "Install restored data" "$LONG_TIMEOUT" cp -a "$RESTORE_TMP_DIR/data/." "$DATA/"
     touch "$DATA/restore-pending" || die "Cannot mark the restored database for startup"
     log "Restart the machine to apply the pending restore"
 }
@@ -403,7 +403,7 @@ restore_test() {
     mv -T "$target/data/backup.bak" "$target/data/db.sqlite3" || die "Cannot stage the drill database"
     run "Restore sentinel" "$QUICK_TIMEOUT" sqlite3 "$target/data/db.sqlite3" \
         "CREATE TABLE drill_sentinel(v TEXT); INSERT INTO drill_sentinel VALUES('restore-drill');"
-    printf '{"signups_allowed": false}\n' > "$target/restore-drill-config.json" || { log "Unable to write the restore drill config"; exit 2; }
+    printf '{"signups_allowed": false}\n' > "$target/restore-drill-config.json" || die "Unable to write the restore drill config"
     log "Restore cold boot"
     boot_log="$target/boot.log"
     if (
@@ -494,7 +494,7 @@ valid_log_directory "$LOG_DIR" || { echo "Error: RESTIC_LOG_DIR must be a dedica
 mkdir -p "$LOG_DIR" 2>/dev/null || :
 trim_logs || { echo "Error: cannot enforce log limits; refusing to create a new log" >&2; guard_failure "Log directory limits cannot be enforced"; }
 if [ "$COMMAND" != backup ]; then
-    trap 'trim_logs || exit 2' EXIT
+    trap 'enforce_log_budget || exit 2' EXIT
     ( : >> "$LOG" ) || { echo "Error: cannot create ${LOG}" >&2; exit 2; }
 fi
 

@@ -1652,6 +1652,13 @@ grep -Fxq -- '-n' /tmp/output
 MESSAGE='abcd1234  abcdefabcdef  files' /restic.sh snapshots >/tmp/output
 grep -Fq '[redacted-fly-machine-host]' /tmp/output
 if grep -Fq 'abcdefabcdef' /tmp/output ./*.log; then exit 1; fi
+rm ./*.log
+printf '%s\n' '#!/bin/sh' 'echo 20260101_000000' >/tmp/bin/date
+chmod +x /tmp/bin/date
+for _ in 1 2; do BACKUP_MAX_USAGE_PERCENT=100 /restic.sh check-disk; done
+set -- ./*.log
+[ "$#" -eq 2 ]
+for file do [ "$(wc -l <"$file")" -eq 1 ]; done
 """
     expect_shell(image, script, "logs remain private and are counted once", "incorrect log mode or early eviction")
 
