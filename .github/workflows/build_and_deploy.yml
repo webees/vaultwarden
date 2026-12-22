@@ -81,6 +81,10 @@ jobs:
               echo "::warning::verified scheduled cleanup is stale; dispatching recovery"
               stale=true
               ;;
+            4)
+              echo "::warning::nightly cleanup latest run failed; production audit reports it"
+              stale=false
+              ;;
             *)
               echo "::error::could not verify the nightly cleanup schedule" >&2
               exit "$result"

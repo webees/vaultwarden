@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Sequence
 
 API_TIMEOUT_SECONDS = 20
-HEALTHY, UNHEALTHY, STALE = 0, 1, 3
+HEALTHY, UNHEALTHY, STALE, TARGET_FAILED = 0, 1, 3, 4
 WORKFLOW_PATTERN = re.compile(r"[A-Za-z0-9_.-]+\.ya?ml")
 REPOSITORY_PATTERN = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 TIMESTAMP_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
@@ -148,10 +148,10 @@ def check_workflow(
     if schedule_age > max_age_seconds:
         return STALE, f"{workflow} latest scheduled run is stale"
     if conclusion != "success":
-        return UNHEALTHY, f"{workflow} latest completed scheduled run did not succeed"
+        return TARGET_FAILED, f"{workflow} latest completed scheduled run did not succeed"
     jobs = api(f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100")
     if not job_succeeded(jobs, job):
-        return UNHEALTHY, f"{workflow} did not complete its {job} job"
+        return TARGET_FAILED, f"{workflow} did not complete its {job} job"
     return HEALTHY, f"{workflow} has a fresh successful {job} run"
 
 def parser() -> argparse.ArgumentParser:
@@ -179,7 +179,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     except HealthError as error:
         print(f"automation health: {error}", file=sys.stderr)
         return UNHEALTHY
-    if status == STALE:
+    if status in (STALE, TARGET_FAILED):
         print(message, file=sys.stderr)
     else:
         print(message)
