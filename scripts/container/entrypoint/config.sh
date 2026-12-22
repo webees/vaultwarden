@@ -57,6 +57,19 @@ validate_caddy_addresses() {
     validate_https_url "$DOMAIN" false
 }
 
+valid_log_directory() {
+    local path="$1"
+    # This path is both a cleanup target and a Restic exclusion pattern.
+    [[ "$path" =~ ^(/[A-Za-z0-9_-][A-Za-z0-9_.-]*){2,}$ ]] || return 1
+    case "$path/" in
+        /data/attachments/*|/data/sends/*|/data/db.sqlite3*|/data/backup.bak*|/data/rsa_key*|/data/config.json/*) return 1 ;;
+    esac
+    while [ -n "$path" ]; do
+        [ ! -L "$path" ] || return 1
+        path="${path%/*}"
+    done
+}
+
 validate_restic_repository() {
     local repository="${RESTIC_REPOSITORY:-}" authority host path
     [ -n "$repository" ] || return 0
@@ -146,9 +159,30 @@ audit_addresses() {
     emit_address_audit
 }
 
-# /data/config.json outranks environment variables; never log its values.
+# Report only recognized top-level keys. Missing configuration uses the environment.
+config_overrides() {
+    local config=/data/config.json keys
+    [ ! -L "$config" ] || return 1
+    [ -e "$config" ] || return 0
+    [ -f "$config" ] && [ -r "$config" ] || return 1
+    keys="$(sqlite3 -batch -bail :memory: "
+        WITH input(doc) AS (SELECT cast(readfile('/data/config.json') AS text))
+        SELECT CASE WHEN json_valid(doc) AND json_type(doc) = 'object' THEN
+          coalesce((SELECT group_concat(key, ', ' ORDER BY key) FROM json_each(doc)
+            WHERE key IN ('admin_token','signups_allowed') OR
+                  (key GLOB 'smtp_?*' AND key NOT GLOB '*[^a-z0-9_]*')), '')
+          ELSE 'invalid' END FROM input;" 2>/dev/null)" || return 1
+    [ "$keys" != invalid ] || return 1
+    printf '%s' "$keys"
+}
+
+check_signup_override() {
+    local keys
+    cd /data && keys="$(config_overrides)" && [[ ", $keys," != *", signups_allowed,"* ]]
+}
+
 harden_config_json() {
-    local config=/data/config.json key overriding=""
+    local config=/data/config.json overriding
     if [ -L "$config" ]; then
         echo "WARNING: refusing symlinked /data/config.json" >&2
         return 0
@@ -160,18 +194,7 @@ harden_config_json() {
     [ -f "$config" ] || return 0
     chown vaultwarden:vaultwarden "$config"
     chmod 600 "$config"
-    for key in admin_token signups_allowed; do
-        if grep -Eq "\"${key}\"[[:space:]]*:" "$config"; then
-            overriding="${overriding}${overriding:+, }${key}"
-        fi
-    done
-    while IFS= read -r key; do
-        overriding="${overriding}${overriding:+, }${key}"
-    done < <(
-        grep -Eo '"smtp_[A-Za-z0-9_]+"[[:space:]]*:' "$config" \
-            | sed -E 's/^"([^"]+)".*/\1/' \
-            | sort -u
-    )
+    overriding="$(config_overrides)" || { echo "Invalid or unreadable /data/config.json" >&2; return 1; }
     if [ -n "$overriding" ]; then
         echo "WARNING: /data/config.json overrides these environment variables: ${overriding}" >&2
         echo "WARNING: remove those keys from /data/config.json and restart so the Fly secrets apply" >&2

@@ -2,69 +2,93 @@
 # Container runtime service supervisor.
 set -euo pipefail
 
-if [ "$(id -u)" = "0" ]; then
+if (( EUID == 0 )); then
     echo "services.sh must run as the unprivileged service user" >&2
     exit 2
 fi
 
-# Caddy and the scheduler restart; Vaultwarden exit stops the container.
 delay="${SUPERVISE_RESTART_DELAY:-5}"
-supervisors=()
-
-if [[ ! "$delay" =~ ^(0|[1-9][0-9]*|0\.[0-9]*[1-9][0-9]*|[1-9][0-9]*\.[0-9]+)$ ]] \
-    || [ "$delay" = 0 ]; then
+if [[ ! $delay =~ ^(0|[1-9][0-9]*)(\.[0-9]+)?$ || ! $delay =~ [1-9] ]]; then
     echo "SUPERVISE_RESTART_DELAY must be a positive number, got '${delay}'" >&2
     exit 2
 fi
 
+# Only service group leaders have start times. Other children are restart timers.
+declare -A service=() started=() crashes=()
+
+read_uptime() {
+    local seconds
+    read -r seconds _ < /proc/uptime
+    uptime_cs=$((10#${seconds/./}))
+}
+
 supervise() {
-    local name="$1" restart="$2" child status
-    shift 2
-    child=""
-    trap 'if [ -n "$child" ]; then
-        kill -TERM -"$child" 2>/dev/null || kill -TERM "$child" 2>/dev/null || :
-    fi
-    exit 0' INT TERM
+    read_uptime
+    case "$1" in
+        vaultwarden) setsid /vaultwarden & ;;
+        caddy) setsid caddy run --config /Caddyfile & ;;
+        crontab) setsid supercronic /crontab & ;;
+    esac
+    service[$!]=$1
+    started[$!]=$uptime_cs
+}
 
-    while :; do
-        setsid "$@" &
-        child=$!
-        if wait "$child"; then status=0; else status=$?; fi
-        child=""
-        if [ "$restart" != "true" ]; then
-            return "$status"
+stop_groups() {
+    local pid tick
+    local -a targets=()
+    for pid; do
+        # Timers and children still entering setsid need a direct signal.
+        kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || :
+        targets+=("-$pid" "$pid")
+    done
+    # Share one grace period across all groups, then confirm they are gone.
+    for ((tick=0; tick<20; tick++)); do
+        kill -0 -- "${targets[@]}" 2>/dev/null || return 0
+        if (( tick == 10 )); then
+            kill -KILL -- "${targets[@]}" 2>/dev/null || :
         fi
-        echo "[${name}] exited with status ${status}, restarting in ${delay}s" >&2
-        sleep "$delay" &
-        child=$!
-        wait "$child" || return $?
-        child=""
+        sleep 0.1
     done
+    echo "Service cleanup timed out" >&2
+    return 1
 }
 
-stop_services() {
-    local pid
-    trap - INT TERM
-    for pid in "${supervisors[@]}"; do
-        kill -TERM "$pid" 2>/dev/null || :
-    done
-    for pid in "${supervisors[@]}"; do
-        wait "$pid" 2>/dev/null || :
-    done
+shutdown() {
+    trap '' INT TERM
+    # TERM can arrive between launching a child and recording its PID.
+    if [[ -n ${!:-} ]]; then service[$!]=stopping; fi
+    stop_groups "${!service[@]}"
 }
 
-supervise vaultwarden false /vaultwarden &
-supervisors+=("$!")
-supervise caddy true caddy run --config /Caddyfile &
-supervisors+=("$!")
-supervise crontab true supercronic /crontab &
-supervisors+=("$!")
+trap shutdown EXIT
+trap 'exit 0' INT TERM
+supervise vaultwarden
+supervise caddy
+supervise crontab
 
-trap 'stop_services; exit 0' INT TERM
-if wait -n "${supervisors[@]}"; then
+while :; do
     status=0
-else
-    status=$?
-fi
-stop_services
-exit "$status"
+    wait -n -p pid || status=$?
+    name=${service[$pid]}
+    if [[ $name == vaultwarden ]]; then exit "$status"; fi
+
+    if [[ -z ${started[$pid]:-} ]]; then
+        unset 'service[$pid]'
+        (( status == 0 )) || exit "$status"
+        supervise "$name"
+        continue
+    fi
+
+    read_uptime
+    if (( uptime_cs - started[$pid] >= 60 * 100 )); then
+        crashes[$name]=0
+    elif (( ++crashes[$name] >= 5 )); then
+        echo "[$name] 5 consecutive exits under 60s, stopping container (last status $status)" >&2
+        exit 1
+    fi
+    stop_groups "$pid"
+    unset 'service[$pid]' 'started[$pid]'
+    echo "[$name] exited with status $status, restarting in ${delay}s" >&2
+    sleep "$delay" &
+    service[$!]=$name
+done

@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
-"""Minimal STARTTLS SMTP sink for the alert-path test.
-
-Speaks just enough SMTP for msmtp: EHLO, STARTTLS, AUTH PLAIN, MAIL, RCPT and
-DATA. The first accepted message is written to --out and the process exits 0,
-so the caller can assert on what actually reached the wire. It uses only the
-standard library, so the same script runs on a developer machine and on the CI
-runner without pulling another image.
-"""
+"""Capture one STARTTLS alert from msmtp for the runtime test."""
 
 import argparse
+from contextlib import ExitStack
+from email.parser import HeaderParser
+from email.utils import getaddresses
+from pathlib import Path
+import re
 import socket
 import ssl
 import sys
@@ -47,7 +45,7 @@ def read_message(reader):
         total_bytes += len(raw)
         if total_bytes > MAX_MESSAGE_BYTES:
             raise ValueError(f"message exceeds {MAX_MESSAGE_BYTES} bytes")
-        lines.append(line)
+        lines.append(line.removeprefix("."))
 
 
 def parse_args(argv=None):
@@ -57,8 +55,8 @@ def parse_args(argv=None):
     )
     parser.add_argument("--cert", required=True, help="PEM certificate chain")
     parser.add_argument("--key", required=True, help="PEM private key")
-    parser.add_argument("--out", required=True, help="where to write the message")
-    parser.add_argument("--ready", required=True, help="file holding the bound port")
+    parser.add_argument("--out", type=Path, required=True, help="where to write the message")
+    parser.add_argument("--ready", type=Path, required=True, help="file holding the bound port")
     parser.add_argument("--port", type=int, default=0, help="0 picks a free port")
     parser.add_argument("--timeout", type=float, default=90.0)
     return parser.parse_args(argv)
@@ -70,74 +68,104 @@ def create_tls_context():
     return context
 
 
-def main():
-    args = parse_args()
+def valid_alert(message, recipients):
+    headers = HeaderParser().parsestr(message)
+    subjects = headers.get_all("Subject", [])
+    addresses = getaddresses(headers.get_all("To", []))
+    return (
+        not headers.defects
+        and len(subjects) == 1
+        and bool(subjects[0].strip())
+        and {address for _, address in addresses} == recipients
+        and bool(headers.get_payload().strip())
+    )
 
-    context = create_tls_context()
-    context.load_cert_chain(args.cert, args.key)
 
-    server = socket.socket()
-    server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    server.bind((args.bind, args.port))
-    server.listen(1)
-    server.settimeout(args.timeout)
-    with open(args.ready, "w", encoding="utf-8") as handle:
-        handle.write(str(server.getsockname()[1]))
+def receive_alert(reader, output, recipients, send):
+    send("354 End data with <CR><LF>.<CR><LF>")
+    message = read_message(reader)
+    if not valid_alert(message, recipients):
+        send("554 Invalid alert")
+        return False
+    with output.open("x", encoding="utf-8") as stream:
+        stream.write(message + "\n")
+    send("250 OK queued")
+    return True
 
-    try:
-        conn, _ = server.accept()
-    except socket.timeout:
-        sys.exit("smtp sink: no connection within %.0fs" % args.timeout)
-    conn.settimeout(args.timeout)
-    reader = conn.makefile("rb")
 
-    def send(line):
-        conn.sendall(line.encode() + b"\r\n")
+def serve(server, context, output):
+    with ExitStack() as stack:
+        conn = stack.enter_context(server.accept()[0])
+        conn.settimeout(server.gettimeout())
+        reader = stack.enter_context(conn.makefile("rb"))
 
-    def readline():
-        return _readline(reader)
+        def send(line):
+            conn.sendall(line.encode() + b"\r\n")
 
-    message = None
-    send("220 sink ESMTP ready")
-    try:
+        send("220 sink ESMTP ready")
+        tls = accepted = has_sender = False
+        recipients = set()
         while True:
-            line = readline()
-            verb = line.split(" ", 1)[0].upper()
+            try:
+                line = _readline(reader)
+            except (EOFError, ConnectionError, TimeoutError):
+                if accepted:
+                    return
+                raise
+            verb = line.partition(" ")[0].upper()
+            if verb == "QUIT":
+                send("221 Bye")
+                if not accepted:
+                    raise EOFError("client left without sending a message")
+                return
+            if verb in ("EHLO", "HELO", "RSET"):
+                has_sender = False
+                recipients.clear()
             if verb in ("EHLO", "HELO"):
                 send("250-sink")
-                send("250-STARTTLS")
-                send("250 AUTH PLAIN")
-            elif verb == "STARTTLS":
-                send("220 Ready to start TLS")
-                conn = context.wrap_socket(conn, server_side=True)
-                conn.settimeout(args.timeout)
-                reader = conn.makefile("rb")
-            elif verb == "AUTH":
-                if len(line.split()) > 2:
-                    send("235 Authentication succeeded")
-                else:
-                    send("334 ")
-                    readline()
-                    send("235 Authentication succeeded")
-            elif verb in ("MAIL", "RCPT", "RSET", "NOOP"):
+                send("250 AUTH PLAIN" if tls else "250 STARTTLS")
+            elif verb in ("NOOP", "RSET"):
                 send("250 OK")
-            elif verb == "DATA":
-                send("354 End data with <CR><LF>.<CR><LF>")
-                message = read_message(reader)
-                send("250 OK queued")
-            elif verb == "QUIT":
-                send("221 Bye")
-                break
+            elif line.upper() == "STARTTLS" and not tls:
+                send("220 Ready to start TLS")
+                reader.close()
+                conn = stack.enter_context(context.wrap_socket(conn, server_side=True))
+                reader = stack.enter_context(conn.makefile("rb"))
+                tls = True
+            elif not tls:
+                send("530 Must issue STARTTLS first")
+            elif accepted or verb == "STARTTLS":
+                send("503 Bad sequence of commands")
+            elif line.upper().startswith("AUTH PLAIN"):
+                if len(line.split()) == 2:
+                    send("334 ")
+                    _readline(reader)
+                send("235 Authentication succeeded")
+            elif not has_sender and re.fullmatch(r"MAIL FROM:\s*<[^<>\s]*>(?: .*)?", line, re.I):
+                has_sender = True
+                send("250 OK")
+            elif has_sender and (match := re.fullmatch(r"RCPT TO:\s*<([^<>\s]+)>(?: .*)?", line, re.I)):
+                recipients.add(match[1])
+                send("250 OK")
+            elif line.upper() == "DATA" and recipients:
+                accepted = receive_alert(reader, output, recipients, send)
+                has_sender = False
+                recipients.clear()
             else:
-                send("502 Command not implemented")
-    except (EOFError, OSError, ssl.SSLError, ValueError) as exc:
-        if message is None:
-            sys.exit("smtp sink: no message arrived (%s)" % exc)
+                send("503 Bad sequence of commands")
 
-    if message is None:
-        sys.exit("smtp sink: the client left without sending a message")
-    with open(args.out, "w", encoding="utf-8") as handle:
-        handle.write(message + "\n")
+
+def main():
+    args = parse_args()
+    context = create_tls_context()
+    try:
+        context.load_cert_chain(args.cert, args.key)
+        with socket.create_server((args.bind, args.port), backlog=1) as server:
+            server.settimeout(args.timeout)
+            args.ready.write_text(str(server.getsockname()[1]), encoding="utf-8")
+            serve(server, context, args.out)
+    except (EOFError, OSError, ValueError) as exc:
+        sys.exit(f"smtp sink: delivery failed ({type(exc).__name__})")
     print("smtp sink: message received")
 
 

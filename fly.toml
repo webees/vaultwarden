@@ -1,17 +1,13 @@
-# The app name is intentionally not committed: it is passed at deploy time
-# with `--app` from a repository secret (see .github/workflows/build_and_deploy.yml).
-# Running `flyctl` by hand needs `--app <name>` too.
+# Pass the app name with --app. The deployment workflow reads it from FLY_APP.
 kill_signal = "SIGINT"
 kill_timeout = "5s"
 primary_region = "sin"
 
-# No [build].image on purpose: two sources of truth for "what is running" is how
-# fly.toml silently went stale. The deploy workflow passes the exact digest the
-# build workflow just published with --image; running `fly deploy` by hand builds
-# this repository's pinned Dockerfile locally instead.
+# The workflow supplies the verified digest with --image. Without that flag,
+# Fly builds from the Dockerfile using the selected builder.
 
-# Fly probes /alive through Caddy. If the proxy stops answering, the machine is
-# taken out of service instead of silently black-holing requests.
+# This top-level probe monitors /alive through Caddy. The deployment workflow
+# checks its status. Fly Proxy routing is independent of this check.
 [checks.health]
 grace_period = "60s"
 interval = "15s"
@@ -22,15 +18,13 @@ timeout = "10s"
 type = "http"
 
 [http_service]
-  # Vaultwarden has no "cold start": every client is a syncing WebSocket, so the
-  # machine must stay up even when it looks idle.
+  # Keep scheduled backups running even when HTTP traffic is idle.
   auto_stop_machines = false
 force_https = true
 internal_port = 8080
 min_machines_running = 1
 
-  # Each Vaultwarden client holds a WebSocket for live sync, so the default
-  # connection limit is easy to hit; make the headroom explicit.
+  # Count open connections, including long-lived sync WebSockets.
   [http_service.concurrency]
   type = "connections"
   soft_limit = 80

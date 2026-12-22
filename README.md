@@ -1,148 +1,149 @@
 # Vaultwarden on Fly.io
 
-Vaultwarden on Fly.io with a Caddy proxy, supervised background processes, and encrypted Restic
-backups to any S3-compatible store such as Cloudflare R2.
+Fly mounts a persistent volume at `/data`. Caddy proxies requests to Vaultwarden. Supercronic
+runs [scheduled jobs](config/crontab), including encrypted Restic backups.
 
-## Architecture
-
-The entrypoint repairs `/data` ownership and modes, drops privileges, and starts one process table. Caddy and Supercronic restart after a crash;
-a Vaultwarden exit stops the container so Fly can replace it. The app name comes only from the `FLY_APP` repository secret.
-Only `scripts/container/` is copied into the image. `scripts/ci/` is repository automation and is excluded from the Docker build context.
+At startup, the entrypoint validates addresses, prepares the volume, applies any pending database
+restore and configures mail. Caddy and Supercronic restart independently. Five consecutive exits
+under 60 seconds for either service, or any Vaultwarden exit, stop the container. See [SECURITY.md](SECURITY.md).
 
 ## Setup
 
-Requirements: an authenticated Fly CLI, Docker for validation, a Fly volume at `/data`, and Restic
-repository credentials.
+Authenticate the Fly CLI. Run the examples in Bash from the repository root.
 
 ```bash
-fly apps create <app-name>
-export FLY_APP=<app-name>
-fly volumes create app_data --region sin --size 1 --app "$FLY_APP"
-cp .env.example .env  # fill it locally; never commit it
+read -r -p 'Fly app name: ' FLY_APP &&
+  fly apps create "${FLY_APP:?Enter an app name}" &&
+  fly volumes create app_data --region sin --size 1 --app "$FLY_APP" &&
+  (umask 077 && cp -n .env.example .env)
+```
+
+Set the domain, Restic repository and credentials in `.env`. Configure [admin access](SECURITY.md#runtime-boundaries).
+
+```bash
 fly secrets import --app "$FLY_APP" < .env
 ```
 
-`CADDY_DOMAINS` is a space-separated Host allowlist; other hosts receive `403`. `/alive` remains
-reachable for Fly checks. `SIGNUPS_ALLOWED=false` is the safe default.
+Use ASCII DNS names or punycode. Omit userinfo, query strings and fragments from URLs.
+Caddy returns `403` for hosts outside `CADDY_DOMAINS` except on `/alive`. Inspect the probe with
+`fly checks list --app "$FLY_APP"`.
 
-Address inputs fail closed: `DOMAIN` must be a canonical HTTPS origin, `RESTIC_REPOSITORY` must be an
-absolute path or unambiguous `s3://` URI, and `HEALTHCHECK_URL` must be an HTTPS base URL. Hosts must be DNS names or canonical ASCII punycode; IP literals, raw Unicode, userinfo, encoding, control characters, and traversal-like paths are rejected before runtime writes.
-
-Alerts are opt-in: hourly backup, freshness, and disk failures use Telegram; monthly verification and restore-drill failures use SMTP and Telegram. Successful backups are quiet.
-`notify-test` exercises every configured transport. An HTTPS `HEALTHCHECK_URL` receives a success ping after backup, verification, or restore drills and `/fail` on guarded failures.
-
-The `/admin` route accepts traffic only from configured Cloudflare ranges when `Cf-Access-Jwt-Assertion` is present. Caddy checks the network source and header presence, not JWT validity.
-Enforce Cloudflare Access for `/admin` and `/admin/*`, and keep the long, random `ADMIN_TOKEN` as a second factor.
+Vaultwarden allows registration by default. Importing `SIGNUPS_ALLOWED=false` disables it.
+Keys in `/data/config.json` override matching environment settings. Startup logs identify overrides
+for `admin_token`, `signups_allowed` and `smtp_*`. Remove conflicting keys and restart to apply Fly secrets.
+[Manual Signup](.github/workflows/manual_signup.yml) on `main` checks for a `signups_allowed` override
+before changing the secret.
 
 ## Deploy
 
-Image and production-input changes build a multi-architecture GHCR image with an `Asia/Shanghai` timestamp tag such as
-`202610180615`. Documentation-only and repository-CI-only commits do not trigger production builds. After runtime verification, that exact index is promoted to `latest`; failures leave it unchanged. Fly deploys the exact amd64 digest, not a tag.
+Set the `FLY_APP` and `FLY_API_TOKEN` repository secrets. Run [Build and Deploy](.github/workflows/build_and_deploy.yml)
+on `main` for the first deployment. Its path filters determine which pushes trigger builds.
+
+The workflow publishes a timestamped multi-architecture image to GHCR. On `main` it promotes the
+tested index to `latest` and deploys the amd64 digest. The newest release must be complete. Every
+Machine must be running the expected digest on a healthy host with all checks passing. Weekly builds
+depend on pending package upgrades. [Nightly cleanup](.github/workflows/ghcr_cleanup.yml) expires
+timestamp tags after 30 days.
+
+### Image rollback
+
+Pick a known working image from the release list. Check its compatibility with the current database
+and `fly.toml` first. Redeploying an image leaves volume data and schema migrations in place.
 
 ```bash
-fly releases --app "$FLY_APP"
-fly status --app "$FLY_APP"
-fly releases rollback <release> --app "$FLY_APP"
+fly releases --image --app "$FLY_APP" &&
+  read -r -p 'Previous image reference: ' PREVIOUS_IMAGE &&
+  fly deploy --image "${PREVIOUS_IMAGE:?Select a release image}" --app "$FLY_APP" &&
+  fly status --app "$FLY_APP"
 ```
 
-Deployment passes only when the newest release is complete, every machine runs the expected digest,
-and all health checks pass. Timestamp tags expire after 30 days; legacy Docker build records and stale
-build caches are removed nightly. Unavailable or malformed automation evidence fails closed, while a stale schedule triggers one bounded recovery.
+## Tuning
 
-Dependabot checks pinned Actions daily; only same-Action SHA/comment updates auto-merge, and stale bot PRs expire after 30 days. Public repositories require a repository Actions policy allowing `pull_request_target` only for the dependency workflow.
-Every two hours the dependency workflow checks official Vaultwarden, Supercronic, Alpine packages, and Cloudflare ranges,
-opens or refreshes one protected PR, and verifies the live release, digest, machines, health, `validate`, and cleanup freshness. The weekly rebuild skips build and deploy unless the published image has pending package upgrades.
+[.env.example](.env.example) lists the defaults.
 
-### Tuning
-
-| Variable | Default | Purpose |
-| :--- | :--- | :--- |
-| `BACKUP_MAX_AGE` | `7200` | Maximum seconds since a successful backup |
-| `BACKUP_MAX_USAGE_PERCENT` | `85` | Volume usage alarm threshold |
-| `RESTIC_LOG_DIR` | `/data/restic-logs` | Bounded operational log directory |
-| `RESTIC_LOG_MAX_BYTES` | `262144` | Maximum size of one log file |
-| `RESTIC_LOG_DIR_MAX_BYTES` | `10485760` | Maximum total log-directory size |
-| `RESTIC_QUICK_TIMEOUT` | `60` | Timeout for short Restic commands |
-| `RESTIC_LONG_TIMEOUT` | `1800` | Timeout for backup and restore commands |
-| `VERIFY_SUBSET` | `10%` | Data percentage read during repository verification |
-| `VERIFY_RETRY_LOCK` | `10m` | Lock wait for scheduled verification |
-| `SUPERVISE_RESTART_DELAY` | `5` | Delay before restarting Caddy or the scheduler |
-
-## Backup And Restore
-
-Backup runs hourly at `:17`; freshness checks run at `:45`, disk checks at `:35`; verification runs at 03:30 and the restore drill at 04:15 on the first day of each month (`Asia/Shanghai`). SQLite `.backup` creates
-`/data/backup.bak`, then `PRAGMA integrity_check` validates it. Snapshots keep keys, attachments, and that consistent database copy; live SQLite files, `icon_cache`, status state, and the configured log directory are excluded.
-Retention is 24 hourly, 7 daily, 4 weekly, 3 monthly, and 3 yearly snapshots before prune. Every
-command is time-bounded, each run log is capped at 256 KiB, and the directory at 10 MiB; logs older than 7 days are removed, and an unmaintainable cap refuses new work.
-
-```bash
-fly ssh console --app "$FLY_APP" -C "/restic.sh {backup|snapshots|verify|restore-test|check-freshness|check-disk}"
-```
-
-`restore-test` checks free space, restores to an isolated temporary directory, validates SQLite, and
-cold-boots Vaultwarden against the restored database. It never changes the production database.
-
-### In-Place Recovery
-
-Live `db.sqlite3` files are intentionally absent from snapshots. The consistent copy is
-`/data/backup.bak`, which the entrypoint swaps in before Vaultwarden starts:
-
-```bash
-fly ssh console --app "$FLY_APP" -C "RESTORE_CONFIRM=yes /restic.sh restore <snapshot-id>"
-fly ssh console --app "$FLY_APP" -C "touch /data/restore-pending"
-fly apps restart "$FLY_APP"
-```
-
-The swap fails closed on symlinks, wrong file types, or an unreadable database, leaving the live
-database untouched and reporting the reason in `fly logs`. Keep an offline copy of
-`RESTIC_PASSWORD`; losing it makes every snapshot unreadable. To rotate it, add the new key with
-`restic key add` before changing the secret.
-
-The Actions operation menu accepts only `check-freshness`, `notify-test`, `snapshots`, `verify`,
-`restore-test`, or `backup`; in-place `restore` remains an SSH operation guarded by `RESTORE_CONFIRM=yes`.
-
-## Security
-
-Caddy adds HSTS, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`, and `X-Robots-Tag`, while removing `Server`,
-`X-Powered-By`, and `Last-Modified`. Access logs redact credentials, forwarding headers, and query strings.
-
-Cloudflare ranges are validated and synchronized from the official IPv4 and IPv6 lists; direct Fly
-traffic still trusts `Fly-Client-IP`. Reserved paths are checked without following symlinks, and all
-runtime processes run as unprivileged `vaultwarden`.
-
-Recurring defects and the guards that must not be simplified away are recorded in [docs/recurring_issues.md](docs/recurring_issues.md).
-
-Follow [SECURITY.md](SECURITY.md): report privately and never include credentials, production identifiers, or unredacted logs.
-
-Settings in `/data/config.json` override matching environment variables. The entrypoint reports when `admin_token`, `signups_allowed`, or any `smtp_*` key wins over a Fly secret; prefer Fly secrets and remove those keys before restart.
-
-## Troubleshooting
-
-| Symptom | Check |
+| Variable | Purpose |
 | :--- | :--- |
-| Repeated machine restarts | `fly logs`; a Vaultwarden exit intentionally stops the stack |
-| Fly health check fails | `fly status`; `/alive` must pass through Caddy |
-| `/admin` returns `403` | Confirm Cloudflare Access is configured and the request reaches the origin through a current Cloudflare range |
-| New settings have no effect | Remove matching keys from `/data/config.json`, then restart |
-| Backup stale or lock stuck | Run `check-freshness`, then inspect `fly logs` and `/data/backup-status.txt` |
-| Restore did not apply | Check `restore-pending` and entrypoint diagnostics |
+| `BACKUP_MAX_AGE` | Maximum seconds since the last successful backup |
+| `BACKUP_MAX_USAGE_PERCENT` | Volume usage percentage that triggers an alert |
+| `RESTIC_LOG_DIR` | Dedicated absolute path such as `/data/restic-logs`. Avoid links, wildcards and application data. |
+| `RESTIC_LOG_MAX_BYTES`, `RESTIC_LOG_DIR_MAX_BYTES` | Byte limits per log and per directory |
+| `RESTIC_QUICK_TIMEOUT` | Seconds for short commands and SQLite checks |
+| `RESTIC_LONG_TIMEOUT` | Seconds for backup, repository checks, pruning and restore |
+| `VERIFY_SUBSET` | Portion of repository data to read during `verify` |
+| `VERIFY_RETRY_LOCK` | How long `verify` waits for a repository lock |
+| `SUPERVISE_RESTART_DELAY` | Seconds before restarting Caddy or Supercronic |
+
+## Backup and Restore
+
+Each hour, `backup` runs at minute 17, `check-disk` at 35 and `check-freshness` at 45.
+On day one of each month, `verify` runs at 03:30 and `restore-test` at 04:30 (`Asia/Shanghai`).
+These jobs and backups wait up to `RESTIC_QUICK_TIMEOUT` for the shared lock. Exit 3 means busy.
+
+Before upload, `backup` must validate `/data/db.sqlite3` and `/data/rsa_key.pem`, create
+`/data/backup.bak` with SQLite `.backup` and check the copy's integrity and Vaultwarden schema.
+Snapshots include the copy, keys and attachments. They exclude live SQLite files, `icon_cache`,
+backup status and the configured log directory. Restic checks the repository after upload, then
+prunes snapshots, keeping 24 hourly, 7 daily, 4 weekly, 3 monthly and 3 yearly snapshots.
+
+Keep an offline copy of `RESTIC_PASSWORD`. To rotate it, run `restic key add` before changing the secret.
+For stale backups, run `check-freshness` and inspect `/data/backup-status.txt` and the run logs.
+Log cleanup removes logs older than seven days. A backup records success only after cleanup succeeds.
+
+### Operations and alerts
+
+[Dependency Updates](.github/workflows/dependency_updates.yml) checks upstream versions, Alpine
+packages, Cloudflare ranges and backup freshness every two hours and after successful builds on `main`.
+Its `operation` menu runs `check-freshness`, `notify-test`, `snapshots`, `verify`, `restore-test` or `backup`.
+The `verify-production` audit runs every two hours or on demand. It checks scheduled workflows and
+compares the deployment with GHCR `latest`, so a rollback to an older digest triggers a mismatch.
+
+```bash
+fly ssh console --app "$FLY_APP" -C "/restic.sh check-disk"
+fly ssh console --app "$FLY_APP" -C "/restic.sh snapshots"
+```
+
+Telegram alerts cover failed backups, disk and freshness checks, verification and drills. SMTP also
+sends the run log for failed verifications and drills. Both channels are optional for scheduled jobs.
+`notify-test` requires both channels to deliver successfully. Successful backups, verifications and
+drills ping `HEALTHCHECK_URL` when configured. Failure alerts ping its `/fail` path.
+
+### Restore drill
+
+Both commands resolve one full snapshot ID, check free space and validate the key and database
+in a new temporary directory. `restore-test` defaults to `latest` and starts a local-only server on
+the copy. It writes logs but leaves live data and the backup success marker alone.
+
+### In-place recovery
+
+Run both SSH steps on the Machine that owns the volume with the same explicit snapshot ID.
+After validation, `restore` overwrites files in `/data`. The database swap occurs on restart.
+
+```bash
+fly status --app "$FLY_APP" &&
+  read -r -p 'Machine ID: ' MACHINE_ID &&
+  read -r -p 'Snapshot ID: ' SNAPSHOT_ID &&
+  fly ssh console --app "$FLY_APP" --machine "${MACHINE_ID:?Select a Machine}" \
+    -C "/restic.sh restore-test ${SNAPSHOT_ID:?Select a snapshot}"
+```
+
+After a successful drill, pause client writes until restart. Run this once in the same shell.
+The confirmed restore validates the copy and creates `/data/restore-pending` under the backup lock.
+
+```bash
+fly ssh console --app "$FLY_APP" --machine "${MACHINE_ID:?}" \
+  -C "env RESTORE_CONFIRM=yes /restic.sh restore ${SNAPSHOT_ID:?}" &&
+  fly machine restart "$MACHINE_ID" --app "$FLY_APP"
+```
+
+On startup the entrypoint checks `backup.bak`, replaces `db.sqlite3` and removes the marker on success.
+Check `fly logs --app "$FLY_APP"` for confirmation. A rejected swap leaves the live database in place.
 
 ## Verification
 
-```bash
-shellcheck scripts/container/*.sh scripts/container/entrypoint/*.sh
-shellcheck scripts/ci/*.sh
-PYTHONPYCACHEPREFIX="${TMPDIR:-/tmp}/vaultwarden-pycache" python3 -m py_compile scripts/ci/*.py tests/*.py
-PYTHONDONTWRITEBYTECODE=1 TMPDIR=/tmp python3 -m unittest discover -s tests -p 'test_*.py'
-docker build --tag vaultwarden:local .
-PYTHONDONTWRITEBYTECODE=1 TMPDIR=/tmp python3 tests/runtime_smoke.py vaultwarden:local
-PYTHONDONTWRITEBYTECODE=1 TMPDIR=/tmp python3 tests/performance.py vaultwarden:local
-```
-
-`tests/runtime_smoke.py` validates supervision, proxy boundaries, backup paths, SMTP delivery, log limits, SQLite integrity, and isolated restore.
-Use `tests/performance.py --write-baseline` and `--baseline` on the same host to enforce the median drift gate.
+See [CONTRIBUTING.md](CONTRIBUTING.md#required-checks) for local checks, including `tests/runtime_smoke.py`.
+[Recurring decisions](docs/recurring_issues.md) link past regressions to their test coverage.
 
 ## License
 
-This repository is licensed under the MIT + NO CLAUDE License (MITNC-1.0); see [LICENSE](LICENSE). Vaultwarden and packaged components retain their upstream licenses.
-See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+The [MIT + NO CLAUDE License](LICENSE) (MITNC-1.0) excludes the parties defined in Section 2.
+Vaultwarden and packaged components retain their upstream licenses.

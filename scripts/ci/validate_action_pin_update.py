@@ -7,17 +7,16 @@ import json
 from pathlib import Path
 import re
 import sys
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
-ALLOWED_PATHS = (
-    re.compile(r"^\.github/workflows/[^/]+\.ya?ml$"),
-    re.compile(r"^\.github/actions/[^/]+/action\.ya?ml$"),
+FILENAME = r"[^/\\\x00-\x1f]+"
+ALLOWED_PATH = re.compile(
+    rf"\.github/(?:workflows/{FILENAME}|actions/(?!\.\.?/){FILENAME}/action)\.ya?ml"
 )
-REMOTE_ACTION = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*$")
 USES_LINE = re.compile(
-    r"^(?P<marker>[+-])(?P<indent>\s*(?:-\s+)?)uses:\s*"
-    r"(?P<action>[^@\s#]+)@(?P<sha>[0-9a-f]{40})"
-    r"\s+#\s+(?P<comment>\S.*?)\s*$"
+    r"[+-](?P<indent>\s*(?:-\s+)?)uses:\s*"
+    r"(?P<action>[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)+)"
+    r"@(?P<sha>[0-9a-f]{40})\s+#\s+\S.*"
 )
 MAX_PATCH_BYTES = 128 * 1024
 MAX_REPORTED_ERRORS = 20
@@ -27,23 +26,52 @@ def _load_files(stream: Any) -> list[dict[str, Any]]:
     payload = json.load(stream)
     if not isinstance(payload, list):
         raise ValueError("GitHub API output must be a JSON array")
-    if payload and all(isinstance(page, list) for page in payload):
-        files = [item for page in payload for item in page]
-    else:
-        files = payload
-    if not files or not all(isinstance(item, dict) for item in files):
+    if all(isinstance(page, list) for page in payload):
+        payload = [item for page in payload for item in page]
+    if not payload or not all(isinstance(item, dict) for item in payload):
         raise ValueError("pull request must contain at least one file entry")
-    return files
+    return payload
 
 
-def _uses_change(line: str) -> tuple[str, str, str, str, str] | None:
-    match = USES_LINE.fullmatch(line)
-    if not match:
-        return None
-    action = match.group("action")
-    if not REMOTE_ACTION.fullmatch(action):
-        return None
-    return match.group("marker"), match.group("indent"), action, match.group("sha"), match.group("comment")
+def _patch_errors(patch: str, item: dict[str, Any]) -> Iterator[str]:
+    hunks: list[dict[str, list[re.Match[str]]]] = []
+    counts = {"additions": 0, "deletions": 0}
+    for line in patch.splitlines():
+        if line.startswith("@@"):
+            hunks.append({"-": [], "+": []})
+            continue
+        if line.startswith((" ", "\\")):
+            continue
+        if not line.startswith(("+", "-")):
+            yield "patch contains unexpected content"
+            continue
+        counts["additions" if line[0] == "+" else "deletions"] += 1
+        if not hunks:
+            yield "changed line is outside a diff hunk"
+            continue
+        pin = USES_LINE.fullmatch(line)
+        if not pin or {".", ".."}.intersection(pin["action"].split("/")):
+            yield "only complete remote Action pin lines may change"
+            continue
+        hunks[-1][line[0]].append(pin)
+
+    counts["changes"] = counts["additions"] + counts["deletions"]
+    for field, actual in counts.items():
+        if field in item and (type(item[field]) is not int or item[field] != actual):
+            yield f"patch does not match GitHub {field}"
+
+    if not hunks:
+        yield "patch has no diff hunks"
+    for hunk in hunks:
+        removed, added = hunk["-"], hunk["+"]
+        if not removed or len(removed) != len(added):
+            yield "Action pin removals and additions must be paired within each hunk"
+            continue
+        for old, new in zip(removed, added):
+            if old["indent"] != new["indent"] or old["action"] != new["action"]:
+                yield "an update may not change indentation or Action identity"
+            if old["sha"] == new["sha"]:
+                yield "Action pin did not change"
 
 
 def validate(files: Sequence[dict[str, Any]]) -> list[str]:
@@ -53,7 +81,7 @@ def validate(files: Sequence[dict[str, Any]]) -> list[str]:
 
     for item in files:
         name = item.get("filename")
-        if not isinstance(name, str) or not any(pattern.fullmatch(name) for pattern in ALLOWED_PATHS):
+        if not isinstance(name, str) or not ALLOWED_PATH.fullmatch(name):
             errors.append(f"unexpected path: {name!r}")
             continue
         if item.get("status") != "modified":
@@ -67,56 +95,20 @@ def validate(files: Sequence[dict[str, Any]]) -> list[str]:
             errors.append(f"{name}: patch exceeds {MAX_PATCH_BYTES} bytes")
             continue
 
-        hunks: list[tuple[list[tuple[str, str, str, str, str]], list[tuple[str, str, str, str, str]]]] = []
-        current: tuple[list[tuple[str, str, str, str, str]], list[tuple[str, str, str, str, str]]] | None = None
-        for line in patch.splitlines():
-            if line.startswith("@@"):
-                current = ([], [])
-                hunks.append(current)
-                continue
-            if line.startswith("\\"):
-                continue
-            if line.startswith(" "):
-                continue
-            if not line.startswith(("+", "-")):
-                errors.append(f"{name}: patch contains unexpected content")
-                continue
-            if current is None:
-                errors.append(f"{name}: changed line is outside a diff hunk")
-                continue
-            change = _uses_change(line)
-            if change is None:
-                errors.append(f"{name}: only complete remote Action pin lines may change")
-                continue
-            (current[0] if change[0] == "-" else current[1]).append(change[1:])
-
-        if not hunks:
-            errors.append(f"{name}: patch has no diff hunks")
-            continue
-        for removed, added in hunks:
-            if not removed or len(removed) != len(added):
-                errors.append(f"{name}: Action pin removals and additions must be paired within each hunk")
-                continue
-            for old, new in zip(removed, added):
-                old_indent, old_action, old_sha, _ = old
-                new_indent, new_action, new_sha, _ = new
-                if old_indent != new_indent or old_action != new_action:
-                    errors.append(f"{name}: an update may not change indentation or Action identity")
-                if old_sha == new_sha:
-                    errors.append(f"{name}: Action pin did not change")
+        errors.extend(f"{name}: {error}" for error in _patch_errors(patch, item))
 
     return errors
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = list(sys.argv[1:] if argv is None else argv)
+    args = sys.argv[1:] if argv is None else argv
     if args:
         print(f"usage: {Path(sys.argv[0]).name} < pages.json", file=sys.stderr)
         return 2
     try:
         files = _load_files(sys.stdin)
         errors = validate(files)
-    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         print(f"action pin update: {exc}", file=sys.stderr)
         return 1
     if errors:

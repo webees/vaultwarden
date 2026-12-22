@@ -62,12 +62,11 @@ suite = Suite("runtime smoke")
 containers: list[str] = []
 images: list[str] = []
 temp_dirs: list[Path] = []
-sink: subprocess.Popen[str] | None = None
 
 
 def run(*args: str, check: bool = True, stream: bool = False) -> subprocess.CompletedProcess[str]:
     """Run a command, capturing both streams so a failure can print them."""
-    result = subprocess.run(args, capture_output=not stream, text=True)
+    result = subprocess.run(args, capture_output=not stream, text=True, timeout=180)
     if check and result.returncode != 0:
         raise SystemExit(
             f"command failed ({result.returncode}): {' '.join(args)}\n"
@@ -91,7 +90,7 @@ def shell_in(
     container: str, script: str, check: bool = True, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
     """Run a short POSIX snippet in the container. The image has no Python."""
-    return exec_in(container, "sh", "-c", script, check=check, env=env)
+    return exec_in(container, "sh", "-ec", script, check=check, env=env)
 
 
 def expect_shell(image: str, script: str, success: str, failure: str) -> None:
@@ -102,22 +101,20 @@ def expect_shell(image: str, script: str, success: str, failure: str) -> None:
     attempts = 3
     wrapped = "\n".join((
         f"printf '%s\\n' '{started}'",
-        "status=0",
-        "(",
-        script,
-        ") || status=$?",
-        f"printf '%s%s\\n' '{ended}' \"$status\"",
+        'sh -eu -c "$1"',
+        "status=$?",
+        f"printf '\\n%s%s\\n' '{ended}' \"$status\"",
         f"[ \"$status\" -ne 0 ] || printf '%s\\n' '{passed}'",
         "exit \"$status\"",
         "",
     ))
     for _ in range(attempts):
-        result = docker("run", "--rm", "--entrypoint", "sh", image, "-c", wrapped, check=False)
+        result = docker("run", "--rm", "--entrypoint", "sh", image, "-c", wrapped, "test", script, check=False)
         output = combined(result)
         status_match = re.search(rf"^{re.escape(ended)}([0-9]+)$", output, re.MULTILINE)
         passed_match = re.search(rf"^{re.escape(passed)}$", output, re.MULTILINE)
         if (
-            status_match
+            status_match and started in output.splitlines()
             and passed_match
             and result.returncode == 0
             and status_match.group(1) == "0"
@@ -143,13 +140,7 @@ def combined(result: subprocess.CompletedProcess[str]) -> str:
 
 def cleanup() -> None:
     for name in containers:
-        docker("rm", "--force", name, check=False)
-    if sink is not None and sink.poll() is None:
-        sink.terminate()
-        try:
-            sink.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            sink.kill()
+        docker("rm", "--force", "--volumes", name, check=False)
     for image in images:
         docker("rmi", "--force", image, check=False)
     for path in temp_dirs:
@@ -237,6 +228,23 @@ def check_process_supervision(container: str) -> None:
             print("\n".join(log.splitlines()[-30:]), file=sys.stderr)
             suite.report()
     suite.ok("the static process table records both restarts")
+
+
+def check_restart_limit(image: str) -> None:
+    script = r"""
+supercronic -test /crontab
+mkdir /tmp/stub
+printf '%s\n' '#!/bin/sh' 'echo start >> /tmp/restarts' 'exit 7' >/tmp/stub/caddy
+chmod +x /tmp/stub/caddy
+rc=0
+PATH="/tmp/stub:$PATH" SUPERVISE_RESTART_DELAY=0.1 I_REALLY_WANT_VOLATILE_STORAGE=true \
+    timeout -k 1 15 /entrypoint.sh >/tmp/supervisor 2>&1 || rc=$?
+[ "$rc" = 1 ]
+[ "$(wc -l </tmp/restarts)" = 5 ]
+grep -Fq '[caddy] 5 consecutive exits' /tmp/supervisor
+[ -z "$(pidof vaultwarden supercronic caddy)" ]
+"""
+    expect_shell(image, script, "restarts stop after five short runs", "unbounded restart or surviving service")
 
 
 def check_invalid_restart_delay(image: str) -> None:
@@ -373,35 +381,102 @@ sed -n 's/^message=//p' /data/backup-status.txt | grep -Fq 'Cannot create backup
     )
 
 
+def check_backup_transitions(image: str) -> None:
+    script = rf"""
+/entrypoint.sh true
+export RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo BACKUP_MAX_AGE=120
+mkdir /tmp/stub
+export PATH="/tmp/stub:$PATH"
+printf '%s\n' '#!/bin/sh' 'echo "$*" >>/tmp/calls' 'if [ "$1" = forget ]; then exit 5; fi' >/tmp/stub/restic
+chmod +x /tmp/stub/restic
+expect_exit() {{
+    want=$1; shift; rc=0
+    /restic.sh "$@" >/tmp/result 2>&1 || rc=$?
+    [ "$rc" -eq "$want" ]
+}}
+status=/data/backup-status.txt
+now=$(date +%s)
+exec 9>/data/restic-logs/backup.lock
+chown vaultwarden:vaultwarden /data/restic-logs/backup.lock
+flock -n 9
+for age in 0 600; do
+    printf 'state=running\nupdated_at=%s\nlast_success=%s\n' "$((now-age))" "$now" >"$status"
+    cp "$status" /tmp/status
+    if [ "$age" = 0 ]; then expect_exit 0 check-freshness; else expect_exit 2 check-freshness; fi
+    cmp "$status" /tmp/status
+done
+printf 'state=running\nupdated_at=%s\nlast_success=%s\n' "$now" "$((now-600))" >"$status"
+expect_exit 2 check-freshness
+for job in backup verify restore-test; do
+    RESTIC_QUICK_TIMEOUT=1 expect_exit 3 "$job"
+done
+RESTORE_CONFIRM=yes expect_exit 3 restore latest
+[ ! -f /tmp/calls ]
+exec 9>&-
+expect_exit 2 check-freshness
+grep -qx state=failed "$status"
+# Complete the suspended backup as the reader acquires the lock.
+printf 'state=running\nupdated_at=%s\nlast_success=1\n' "$now" >"$status"
+printf '%s\n' '#!/bin/sh' 'printf "state=ok\nlast_success=%s\n" "$(date +%s)" >/data/backup-status.txt' 'exec /usr/bin/flock "$@"' >/tmp/stub/flock
+chmod +x /tmp/stub/flock
+expect_exit 0 check-freshness
+grep -qx state=ok "$status"
+rm /tmp/stub/flock
+sqlite3 /data/db.sqlite3 "{RESTORE_SQL}"
+printf fixture >/data/rsa_key.pem
+printf 'state=ok\nlast_success=%s\n' "$now" >"$status"
+cat >/tmp/stub/curl <<'CURL'
+#!/bin/sh
+printf '%s\n' "$*" >>/tmp/alerts
+printf '%s\n' '{{"ok":true}}' 'HTTP_STATUS=200'
+CURL
+chmod +x /tmp/stub/curl
+TELEGRAM_BOT_TOKEN='123456:selftest' TELEGRAM_CHAT_ID='@selftest_channel' expect_exit 2 backup
+grep -Fq 'Task Failed: Snapshot prune (exit 5)' /tmp/alerts
+[ "$(grep -Fc 'Task Failed:' /tmp/alerts)" = 1 ]
+grep -q '^forget .*--prune$' /tmp/calls
+grep -qx state=failed "$status"
+grep -qx "last_success=$now" "$status"
+grep -Fqx 'message=Task failed: Snapshot prune (exit 5)' "$status"
+printf '%s\n' '#!/bin/sh' 'exit 0' >/tmp/stub/restic
+printf '%s\n' '#!/bin/sh' 'if [ "$2" = /data/backup-status.txt ] && grep -qx state=ok "$1"; then exit 1; fi' 'exec /bin/mv "$@"' >/tmp/stub/mv
+chmod +x /tmp/stub/mv
+printf 'state=ok\nlast_success=42\n' >"$status"
+expect_exit 2 backup
+grep -qx state=failed "$status"
+grep -qx last_success=42 "$status"
+grep -Fq 'Cannot record backup completion state' /tmp/result
+printf '%s\n' '#!/bin/sh' 'if [ "$1" = check ]; then printf "state=ok\nlast_success=99\n" >/data/backup-status.txt; exit 2; fi' >/tmp/stub/restic
+expect_exit 2 verify
+grep -qx last_success=99 "$status"
+for key in last_success=1 last_success= state= updated_at=; do
+    printf 'state=ok\nupdated_at=%s\nlast_success=%s\n%s\n' "$now" "$now" "$key" >"$status"
+    expect_exit 2 check-freshness
+done
+"""
+    expect_shell(image, script, "backup state and locks are consistent", "invalid backup state transition")
+
+
 def check_freshness_uptime_read_failure(image: str) -> None:
     """A missing instance age must fail closed, not look like a new volume."""
     script = r"""
-set -eu
 chown -R vaultwarden:vaultwarden /data
-printf 'state=unknown\nupdated_at=0\nlast_success=0\nmessage=No backup recorded\n' \
-    >/data/backup-status.txt
-chown vaultwarden:vaultwarden /data/backup-status.txt
-mkdir -p /tmp/stub
-printf '#!/bin/sh\nexit 9\n' >/tmp/stub/cut
-chmod +x /tmp/stub/cut
-rc=0
-PATH="/tmp/stub:$PATH" BACKUP_MAX_AGE=7200 \
-    /restic.sh check-freshness >/tmp/freshness-uptime.log 2>&1 || rc=$?
-[ "$rc" -eq 2 ]
-grep -Fq 'Cannot determine the instance age' /tmp/freshness-uptime.log
-grep -qx 'state=failed' /data/backup-status.txt
-
-printf 'state=unknown\nupdated_at=0\nlast_success=0\nmessage=No backup recorded\n' \
-    >/data/backup-status.txt
-printf '#!/bin/sh\nprintf "not-a-number\\n"\n' >/tmp/stub/cut
-rc=0
-PATH="/tmp/stub:$PATH" BACKUP_MAX_AGE=7200 \
-    /restic.sh check-freshness >/tmp/freshness-uptime.log 2>&1 || rc=$?
-[ "$rc" -eq 2 ]
-grep -Fq 'Cannot determine the instance age' /tmp/freshness-uptime.log
-printf 'state=failed\nupdated_at=1\nlast_success=%s\nmessage=Restore drill failed\n' "$(date -u +%s)" >/data/backup-status.txt; chown vaultwarden:vaultwarden /data/backup-status.txt; rm /tmp/stub/cut
-PATH="/tmp/stub:$PATH" /restic.sh check-freshness >/tmp/freshness-failed.log 2>&1
-grep -Fq 'Last successful backup was' /tmp/freshness-failed.log
+mkdir /tmp/stub
+export PATH="/tmp/stub:$PATH"
+for cmd in 'exit 9' 'echo bad' 'echo 999999999999999999999'; do
+    printf 'state=unknown\nupdated_at=0\nlast_success=0\n' >/data/backup-status.txt
+    printf '#!/bin/sh\n%s\n' "$cmd" >/tmp/stub/cut
+    chmod +x /tmp/stub/cut
+    rc=0
+    /restic.sh check-freshness >/tmp/result 2>&1 || rc=$?
+    [ "$rc" -eq 2 ]
+    grep -Fq 'Cannot determine the instance age' /tmp/result
+    grep -qx state=failed /data/backup-status.txt
+done
+rm /tmp/stub/cut
+printf 'state=failed\nupdated_at=1\nlast_success=%s\nmessage=Restore drill failed\n' "$(date -u +%s)" >/data/backup-status.txt
+/restic.sh check-freshness >/tmp/result 2>&1
+grep -Fq 'Last successful backup was' /tmp/result
 """
     expect_shell(
         image,
@@ -453,58 +528,120 @@ fi
 
 
 def check_snapshot_argument_boundaries(image: str) -> None:
-    """Snapshot references stay bounded, and the drill target stays isolated."""
+    """Resolve once, then use that exact ID for sizing and the isolated restore."""
     script = r"""
-set -eu
 chown -R vaultwarden:vaultwarden /data
-mkdir -p /tmp/stub; cat >/tmp/stub/restic <<'EOF'
+mkdir /tmp/stub
+cat >/tmp/stub/restic <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>/tmp/restic-args
 case "$1" in
-    stats) printf '{"total_size":1024}\n' ;;
-    snapshots) printf '%s\n' '[{"short_id":"01234567","id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}]' ;;
+    stats) printf '%s\n' "$STATS" ;;
+    snapshots) printf '%s\n' "$SNAPSHOTS" ;;
+    restore)
+        if [ -n "${STAGE:-}" ]; then
+            mkdir -p "$3/data"
+            cp /data/backup.bak "$3/data/backup.bak"
+            printf restored >"$3/data/rsa_key.pem"
+            if [ "$STAGE" = unsafe ]; then touch "$3/data/db.sqlite3-wal"; fi
+        fi ;;
 esac
-exit 0
 EOF
 chmod +x /tmp/stub/restic
-rm -f /tmp/restic-args
-RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo RESTORE_CONFIRM=yes \
-    PATH="/tmp/stub:$PATH" /restic.sh restore 01234567 >/tmp/restore-arg.log 2>&1
-grep -Fq 'restore --target / -- 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' /tmp/restic-args
+export PATH="/tmp/stub:$PATH" RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo
+id=$(printf '01234567%056d' 0)
+export SNAPSHOTS="[{\"short_id\":\"01234567\",\"id\":\"$id\"}]" STATS='{"total_size":1024}'
+sqlite3 /data/backup.bak 'CREATE TABLE users(id); CREATE TABLE __diesel_schema_migrations(id);'
+chown vaultwarden:vaultwarden /data/backup.bak
+expect_failure() {
+    rm -f /tmp/restic-args
+    rc=0
+    "$@" >/tmp/restore.log 2>&1 || rc=$?
+    [ "$rc" = 2 ]
+}
+# A pre-existing backup cannot make a snapshot with no database succeed.
+RESTORE_CONFIRM=yes expect_failure /restic.sh restore 01234567
+STAGE=unsafe RESTORE_CONFIRM=yes expect_failure /restic.sh restore 01234567
+[ ! -e /data/db.sqlite3-wal ]
+[ ! -e /data/restore-pending ]
+[ ! -e /data/rsa_key.pem ]
+STAGE=yes RESTORE_CONFIRM=yes /restic.sh restore 01234567 >/tmp/restore.log 2>&1
+grep -Eq "^restore --target /tmp/restic-restore\..* -- $id$" /tmp/restic-args
+[ -f /data/restore-pending ]
+[ "$(cat /data/rsa_key.pem)" = restored ]
+if RESTORE_CONFIRM=yes /restic.sh restore latest; then exit 1; fi
+rm /data/restore-pending
+for ref in latest 01234567; do
+    expect_failure /restic.sh restore-test "$ref"
+    grep -Fxq "snapshots --json -- $ref" /tmp/restic-args
+    grep -Fxq "stats --json -- $id" /tmp/restic-args
+    grep -Eq "^restore --target /tmp/restic-restore\..* -- $id$" /tmp/restic-args
+done
+for bad in '[]' 'invalid' "$SNAPSHOTS" "[{\"id\":\"$id\"},{\"id\":\"$id\"}]"; do
+    SNAPSHOTS="$bad" expect_failure /restic.sh restore-test deadbeef
+    grep -Fq 'Unable to resolve snapshot' /tmp/restore.log
+    [ "$(grep -Ec '^(stats|restore) ' /tmp/restic-args)" = 0 ]
+done
+for bad in '{"total_size":-1}' '{"total_size":1.5}' '{"total_size":9999999999999999}'; do
+    STATS="$bad" expect_failure /restic.sh restore-test
+    grep -Fxq "stats --json -- $id" /tmp/restic-args
+    [ "$(grep -c '^restore ' /tmp/restic-args)" = 0 ]
+done
+expect_failure /restic.sh restore-test --help
+[ ! -e /tmp/restic-args ]
 
-rc=0
-RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo \
-    PATH="/tmp/stub:$PATH" /restic.sh restore-test 01234567 \
-    >/tmp/restore-test-arg.log 2>&1 || rc=$?
-[ "$rc" -eq 2 ]
-grep -Fq 'stats --json -- 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' /tmp/restic-args
-grep -Eq '^restore --target /tmp/restic-restore\..* -- 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef$' /tmp/restic-args
-rc=0
-RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo \
-    PATH="/tmp/stub:$PATH" /restic.sh restore-test deadbeef \
-    >/tmp/restore-test-stale.log 2>&1 || rc=$?
-[ "$rc" -eq 2 ]
-grep -Fq 'Snapshot deadbeef is not present' /tmp/restore-test-stale.log
-! grep -Fq 'restic-restore.' /tmp/restic-args
-
-# Removing the isolated target must send the same restore into live data.
-sed 's|target="$RESTORE_TMP_DIR"|target=/data|' /restic.sh >/tmp/restic-live-target.sh
-grep -Fq 'target=/data boot_log=' /tmp/restic-live-target.sh
+# A broken isolation guard must be observable even though the stub writes nothing.
+sed 's|restore --target "$RESTORE_TMP_DIR"|restore --target /data|' /restic.sh >/tmp/restic-live-target.sh
+grep -Fq 'restic restore --target /data --' /tmp/restic-live-target.sh
 chmod +x /tmp/restic-live-target.sh
-rm -f /tmp/restic-args
-rc=0
-RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo \
-    PATH="/tmp/stub:$PATH" /tmp/restic-live-target.sh restore-test 01234567 \
-    >/tmp/restore-isolation-mutation.log 2>&1 || rc=$?
-[ "$rc" -eq 2 ]
-grep -Fxq 'restore --target /data -- 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' /tmp/restic-args
+expect_failure /tmp/restic-live-target.sh restore-test 01234567
+grep -Fxq "restore --target /data -- $id" /tmp/restic-args
 """
-    expect_shell(
-        image,
-        script,
-        "snapshot references stay bounded and the restore drill mutation reaches live data",
-        "a snapshot reference was parsed as an option or the restore target was not isolated",
-    )
+    expect_shell(image, script, "snapshot selection and space checks", "invalid snapshot or drill target")
+
+
+def check_backup_sources(image: str) -> None:
+    script = r"""
+mkdir /tmp/stub
+printf '%s\n' '#!/bin/sh' 'touch /tmp/backend-called' >/tmp/stub/restic
+chmod +x /tmp/stub/restic
+chown vaultwarden:vaultwarden /data
+export PATH="/tmp/stub:$PATH" RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo
+mkdir /data/attachments
+ln -s /data/attachments /data/linked
+printf keep >/data/attachments/not-a-log.log
+for dir in / /data /tmp /data/attachments /data/attachments/private /data/linked '/data/*' /data/logs/..; do
+    rc=0
+    RESTIC_LOG_DIR="$dir" RESTIC_LOG_MAX_BYTES=1 /restic.sh check-disk >/tmp/result 2>&1 || rc=$?
+    [ "$rc" = 2 ]
+    grep -q 'RESTIC_LOG_DIR' /tmp/result
+done
+[ "$(cat /data/attachments/not-a-log.log)" = keep ]
+[ ! -e /data/attachments/private ]
+reject_backup() {
+    rc=0
+    /restic.sh backup >/tmp/backup.log 2>&1 || rc=$?
+    [ "$rc" = 2 ]
+    grep -qx state=failed /data/backup-status.txt
+    [ ! -e /tmp/backend-called ]
+}
+printf 'fixture' >/data/rsa_key.pem
+reject_backup
+[ ! -e /data/db.sqlite3 ]
+: >/data/db.sqlite3
+reject_backup
+sqlite3 /data/db.sqlite3 'create table users(id);'
+reject_backup
+sqlite3 /data/db.sqlite3 'create table __diesel_schema_migrations(id);'
+: >/data/rsa_key.pem
+reject_backup
+printf 'fixture' >/data/rsa_key.pem
+touch /data/restore-pending
+printf pending >/data/backup.bak
+reject_backup
+[ "$(cat /data/backup.bak)" = pending ]
+"""
+    expect_shell(image, script, "invalid backup sources stop before upload", "unsafe backup input accepted")
 
 
 def check_sqlite_integrity_contract(image: str) -> None:
@@ -516,7 +653,7 @@ rm -rf /tmp/stub /tmp/restic-calls
 mkdir -p /data/restic-logs /tmp/stub
 chown -R vaultwarden:vaultwarden /data
 sqlite3 /data/db.sqlite3 \
-    "PRAGMA ignore_check_constraints=ON; CREATE TABLE t(v INTEGER CHECK(v > 0)); INSERT INTO t VALUES(-1);"
+    "CREATE TABLE users(id); CREATE TABLE __diesel_schema_migrations(id); PRAGMA ignore_check_constraints=ON; CREATE TABLE t(v INTEGER CHECK(v > 0)); INSERT INTO t VALUES(-1);"
 printf 'test key\n' >/data/rsa_key.pem
 chown vaultwarden:vaultwarden /data/rsa_key.pem
 printf '%s\n' \
@@ -530,7 +667,7 @@ PATH="/tmp/stub:$PATH" RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo \
 [ "$rc" -eq 2 ]
 grep -Fq 'SQLite check' /tmp/sqlite-integrity.log
 grep -Fq 'CHECK constraint failed in t' /tmp/sqlite-integrity.log
-! grep -Eq '^backup ' /tmp/restic-calls
+[ ! -e /tmp/restic-calls ]
 grep -Fq 'state=failed' /data/backup-status.txt
 """
     expect_shell(
@@ -571,7 +708,7 @@ rc=0
 PATH="/tmp/stub:$PATH" RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo \
     /restic.sh snapshots >/tmp/restic-tail-failure.log 2>&1 || rc=$?
 [ "$rc" -eq 2 ]
-! grep -Fq '✓' /tmp/restic-tail-failure.log
+[ "$(grep -c -F '✓' /tmp/restic-tail-failure.log)" = 0 ]
 
 rm -rf /data/restic-logs
 mkdir -p /data/restic-logs
@@ -679,6 +816,8 @@ def check_post_backup_trim_failure(image: str) -> None:
 set -eu
 rm -rf /data/* /tmp/stub /tmp/post-trim.log /tmp/heartbeat-calls
 mkdir -p /data/restic-logs /tmp/stub; chown vaultwarden:vaultwarden /data /data/restic-logs
+sqlite3 /data/db.sqlite3 'create table users(id); create table __diesel_schema_migrations(id);'
+printf fixture >/data/rsa_key.pem
 printf 'state=unknown\nupdated_at=0\nlast_success=0\nmessage=seed\n' >/data/backup-status.txt; chown vaultwarden:vaultwarden /data/backup-status.txt
 printf '%s\n' \
     '#!/bin/sh' \
@@ -688,7 +827,7 @@ printf '%s\n' \
     'exit 0' >/tmp/stub/restic
 printf '%s\n' \
     '#!/bin/sh' \
-    'case "$*" in *"PRAGMA integrity_check"*) printf "ok\n" ;; esac' \
+    'case "$*" in *"PRAGMA integrity_check"*) printf "ok\n" ;; *".backup "*) cp /data/db.sqlite3 /data/backup.bak ;; esac' \
     'exit 0' >/tmp/stub/sqlite3
 printf '%s\n' \
     '#!/bin/sh' \
@@ -706,7 +845,7 @@ grep -Fq 'cannot enforce the per-file log cap' /tmp/post-trim.log
 grep -Fq 'cannot enforce log limits after backup' /tmp/post-trim.log
 grep -Fq 'state=failed' /data/backup-status.txt
 grep -Fq 'message=Task failed: Log directory limits cannot be enforced after backup' /data/backup-status.txt
-! grep -Fq 'state=ok' /data/backup-status.txt
+[ "$(grep -c -F 'state=ok' /data/backup-status.txt)" = 0 ]
 grep -Fq 'last_success=0' /data/backup-status.txt
 [ "$(cat /tmp/heartbeat-calls)" = failed ]
 
@@ -716,6 +855,8 @@ grep -Fq 'last_success=0' /data/backup-status.txt
 sed 's/^    if ! trim_logs; then$/    if false; then/' /restic.sh >/tmp/restic-mutated.sh
 chmod +x /tmp/restic-mutated.sh
 rm -rf /data/*; mkdir -p /data/restic-logs; chown vaultwarden:vaultwarden /data /data/restic-logs
+sqlite3 /data/db.sqlite3 'create table users(id); create table __diesel_schema_migrations(id);'
+printf fixture >/data/rsa_key.pem
 printf 'state=unknown\nupdated_at=0\nlast_success=0\nmessage=seed\n' >/data/backup-status.txt; chown vaultwarden:vaultwarden /data/backup-status.txt
 rm -f /tmp/heartbeat-calls
 rc=0
@@ -1097,7 +1238,7 @@ def check_apk_stub(work: Path, image: str) -> None:
     docker("cp", str(stub), f"{stub_container}:/sbin/apk")
     exec_in(stub_container, "chmod", "+x", "/sbin/apk")
     docker("commit", "--change", "ENTRYPOINT []", stub_container, stub_image)
-    docker("rm", "--force", stub_container)
+    docker("rm", "--force", "--volumes", stub_container)
     containers.remove(stub_container)
 
     result = run(str(REPO_ROOT / "scripts" / "ci" / "dependencies.sh"), "apk", stub_image, check=False)
@@ -1109,497 +1250,189 @@ def check_apk_stub(work: Path, image: str) -> None:
 
 
 def check_smtp_delivery(work: Path, image: str) -> None:
-    """The monthly integrity check is the one job that still reports by email."""
-    global sink
-    smtp_dir = work / "smtp"
-    smtp_dir.mkdir()
-    cert, key = smtp_dir / "cert.pem", smtp_dir / "key.pem"
-    ready, message, smtp_run = smtp_dir / "port", smtp_dir / "message.txt", smtp_dir / "run.log"
-    run(
-        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
-        "-keyout", str(key), "-out", str(cert),
-        "-subj", "/CN=host.docker.internal",
-        "-addext", "subjectAltName=DNS:host.docker.internal,DNS:localhost,IP:127.0.0.1",
-    )
-    sink = subprocess.Popen(
-        [
+    """Send a failed Restic check through the image's mailer to the STARTTLS sink."""
+    from contextlib import ExitStack
+    from email.parser import HeaderParser
+
+    host = "host.docker.internal"
+    recipient = "ops@example.com"
+    with ExitStack() as stack:
+        smtp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=work, prefix="smtp-")))
+        cert, key = smtp_dir / "cert.pem", smtp_dir / "key.pem"
+        ready, message = smtp_dir / "port", smtp_dir / "message.txt"
+        run(
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+            "-keyout", str(key), "-out", str(cert),
+            "-subj", f"/CN={host}",
+            "-addext", f"subjectAltName=DNS:{host},DNS:localhost,IP:127.0.0.1",
+        )
+        sink = stack.enter_context(subprocess.Popen([
             sys.executable, str(TESTS_DIR / "smtp_sink.py"),
             "--bind", "0.0.0.0",
             "--cert", str(cert), "--key", str(key),
             "--out", str(message), "--ready", str(ready), "--timeout", "120",
-        ]
-    )
-    for _ in range(100):
-        if ready.exists() and ready.stat().st_size:
-            break
-        time.sleep(0.1)
-    if not (ready.exists() and ready.stat().st_size):
-        print("the SMTP sink never reported its port", file=sys.stderr)
-        suite.report()
-    port = ready.read_text().strip()
+        ]))
+        stack.callback(sink.kill)  # Stop a blocked accept before Popen waits on exit.
+        for _ in range(100):
+            if sink.poll() is not None:
+                raise SystemExit("SMTP sink exited before startup")
+            if ready.exists() and (port := ready.read_text().strip()):
+                break
+            time.sleep(0.1)
+        else:
+            raise SystemExit("SMTP sink did not report a port within 10 seconds")
 
-    container = f"smtp-{os.getpid()}"
-    docker(
-        "run", "--detach", "--name", container,
-        "--add-host=host.docker.internal:host-gateway",
-        "--env", "CADDY_DOMAINS=example.com",
-        "--env", "DOMAIN=https://example.com",
-        "--env", "I_REALLY_WANT_VOLATILE_STORAGE=true",
-        "--env", "SMTP_HOST=host.docker.internal",
-        "--env", f"SMTP_PORT={port}",
-        "--env", "SMTP_TO=ops@example.com",
-        "--env", "SMTP_USERNAME=user",
-        "--env", "SMTP_PASSWORD=secret",
-        image,
-    )
-    containers.append(container)
-    up = False
-    for _ in range(30):
-        has_config = exec_in(container, "test", "-s", "/etc/msmtprc", check=False).returncode == 0
-        if has_config and wait_for_alive(container):
-            up = True
-            break
-        time.sleep(2)
-    if not up:
-        print("the alert test container never came up", file=sys.stderr)
-        print(access_log(container), file=sys.stderr)
-        suite.report()
+        container = docker(
+            "run", "--detach", f"--add-host={host}:host-gateway",
+            "--env", "CADDY_DOMAINS=example.com",
+            "--env", "DOMAIN=https://example.com",
+            "--env", "I_REALLY_WANT_VOLATILE_STORAGE=true",
+            "--env", f"SMTP_HOST={host}",
+            "--env", f"SMTP_PORT={port}",
+            "--env", f"SMTP_TO={recipient}",
+            "--env", "SMTP_USERNAME=user",
+            "--env", "SMTP_PASSWORD=secret",
+            image,
+        ).stdout.strip()
+        stack.callback(docker, "rm", "--force", "--volumes", container)
+        if not wait_for_alive(container):
+            raise SystemExit("SMTP test container failed its health check")
+        exec_in(container, "test", "-s", "/etc/msmtprc")
+        docker("cp", str(cert), f"{container}:/tmp/sink-ca.pem")
+        shell_in(container, "cat /tmp/sink-ca.pem >> /etc/ssl/certs/ca-certificates.crt")
 
-    # The sink is self-signed, so the container has to trust it: msmtp reads the
-    # system bundle the image already points tls_trust_file at.
-    docker("cp", str(cert), f"{container}:/tmp/sink-ca.pem")
-    shell_in(container, "cat /tmp/sink-ca.pem >> /etc/ssl/certs/ca-certificates.crt")
+        result = exec_in(
+            container, "/restic.sh", "verify", check=False,
+            env={"RESTIC_PASSWORD": "selftest", "RESTIC_REPOSITORY": "/tmp/no-such-repository"},
+        )
+        suite.same("the alert path keeps the failing run's exit status", 2, result.returncode)
+        suite.same("the run recorded the delivery", True, "Alert email sent" in combined(result))
 
-    # The hourly jobs stay on Telegram, so drive the rare email path instead:
-    # point the monthly integrity check at a repository that does not exist.
-    result = exec_in(
-        container,
-        "/restic.sh",
-        "verify",
-        env={"RESTIC_PASSWORD": "selftest", "RESTIC_REPOSITORY": "/tmp/no-such-repository"},
-        check=False,
-    )
-    smtp_run.write_text(combined(result))
-    for _ in range(60):
-        if message.exists() and message.stat().st_size:
-            break
-        time.sleep(1)
-    if not (message.exists() and message.stat().st_size):
-        suite.bad("no message reached the SMTP sink")
-        print("\n".join(smtp_run.read_text().splitlines()[:20]), file=sys.stderr)
-        suite.report()
-    suite.ok("a real alert reached the SMTP sink over STARTTLS")
-
-    delivered = message.read_text(errors="replace")
-    suite.same(
-        "the delivered message carries the alert subject",
-        True,
-        "Subject: [Vaultwarden] Repository verification failed" in delivered,
-    )
-    if "ops@example.com" not in delivered:
-        suite.bad("the delivered message lost its recipient")
-        print("\n".join(delivered.splitlines()[:15]), file=sys.stderr)
-        suite.report()
-    suite.ok("the delivered message is addressed to the configured recipient")
-    if "Alert email sent" not in smtp_run.read_text():
-        suite.bad("the run did not record the delivery")
-        print("\n".join(smtp_run.read_text().splitlines()[:20]), file=sys.stderr)
-        suite.report()
-    suite.ok("the run recorded the delivery")
-    mail_log = exec_in(
-        container,
-        "sh",
-        "-c",
-        'if [ -e /data/restic-logs/msmtp.log ]; then '
-        'awk -v needle="$SMTP_TO" \'index($0, needle) {count++} END {print count + 0}\' '
-        '/data/restic-logs/msmtp.log; else printf "0\\n"; fi',
-        env={"SMTP_TO": "ops@example.com"},
-    )
-    suite.same("the mailer does not persist the recipient in a delivery log", "0", mail_log.stdout.strip())
-    suite.same("the alert path keeps the failing run's exit status", 2, result.returncode)
+        # The sink closes the message file before acknowledging delivery.
+        try:
+            status = sink.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            raise SystemExit("SMTP sink did not finish after the delivery attempt") from None
+        if status or not message.is_file() or not message.stat().st_size:
+            raise SystemExit("SMTP sink did not accept the alert over STARTTLS")
+        suite.ok("a real alert reached the SMTP sink over STARTTLS")
+        headers = HeaderParser().parsestr(message.read_text(encoding="utf-8"))
+        subject = "[Vaultwarden] Repository verification failed"
+        suite.same("the delivered message carries the alert subject", True, headers.get_all("Subject") == [subject])
+        suite.same("the delivered message is addressed to the configured recipient", True, headers.get_all("To") == [recipient])
+        mail_log = shell_in(container, r"""
+log=/data/restic-logs/msmtp.log
+[ ! -e "$log" ] || awk -v to="$SMTP_TO" 'index($0, to) {exit 1}' "$log"
+""", check=False)
+        suite.same("the mailer does not persist the recipient in a delivery log", 0, mail_log.returncode)
 
 
-def check_restore_swap(image: str) -> None:
-    """A snapshot carries the hot copy, and the entrypoint applies it on boot."""
-    container = scratch(image, f"restore-swap-{os.getpid()}")
-    shell_in(
-        container,
-        "mkdir -p /data\n"
-        'sqlite3 /data/backup.bak "CREATE TABLE t(v); INSERT INTO t VALUES(7);"\n'
-        'printf "stale-database" > /data/db.sqlite3\n'
-        'printf "stale-wal" > /data/db.sqlite3-wal\n'
-        'printf "stale-journal" > /data/db.sqlite3-journal\n'
-        "touch /data/restore-pending\n",
-    )
-    shell_in(container, "/entrypoint.sh true")
-    value = exec_in(container, "sqlite3", "/data/db.sqlite3", "SELECT v FROM t", check=False).stdout.strip()
-    wal_left = exec_in(container, "test", "-e", "/data/db.sqlite3-wal", check=False).returncode == 0
-    journal_left = exec_in(container, "test", "-e", "/data/db.sqlite3-journal", check=False).returncode == 0
-    marker_left = exec_in(container, "test", "-e", "/data/restore-pending", check=False).returncode == 0
-    owner = exec_in(container, "stat", "-c", "%U", "/data/db.sqlite3", check=False).stdout.strip()
-    scratch_left = exec_in(container, "test", "-e", "/data/db.sqlite3.new", check=False).returncode == 0
-    if (
-        value == "7"
-        and not wal_left
-        and not journal_left
-        and not marker_left
-        and owner == "vaultwarden"
-        and not scratch_left
+RESTORE_SQL = "CREATE TABLE users(id); CREATE TABLE __diesel_schema_migrations(id); CREATE TABLE t(v); INSERT INTO t VALUES(7);"
+
+
+def check_restore_targets(image: str) -> None:
+    for name, prepare in (
+        ("missing", ""),
+        ("scratch", "mkdir -p /data/db.sqlite3.new/nested && touch /data/db.sqlite3.new/nested/file"),
+        ("stale", "printf old >/data/db.sqlite3"),
+        ("links", "printf old >/data/db.sqlite3"),
     ):
-        suite.ok("an armed restore swaps backup.bak and clears every SQLite sidecar")
-        return
-    suite.bad("an armed restore did not swap the database cleanly")
-    print(
-        f"value={value} wal_left={wal_left} journal_left={journal_left} "
-        f"marker_left={marker_left} owner={owner} scratch_left={scratch_left}",
-        file=sys.stderr,
-    )
-    suite.report()
+        script = f"mode={name}\n{prepare}\n" + rf"""
+sqlite3 /data/backup.bak "{RESTORE_SQL}"
+for kind in wal shm journal; do
+    printf '%s' "$kind" >"/tmp/$kind"
+    case "$mode" in
+        links) ln -s "/tmp/$kind" "/data/db.sqlite3-$kind" ;;
+        stale) cp "/tmp/$kind" "/data/db.sqlite3-$kind" ;;
+    esac
+done
+touch /data/restore-pending
+/entrypoint.sh echo started >/tmp/start
+grep -qx started /tmp/start
+for kind in wal shm journal; do
+    [ ! -e "/data/db.sqlite3-$kind" ]
+    [ ! -L "/data/db.sqlite3-$kind" ]
+    [ "$(cat "/tmp/$kind")" = "$kind" ]
+done
+[ "$(stat -c '%U:%a' /data/db.sqlite3)" = vaultwarden:600 ]
+[ "$(sqlite3 -readonly /data/db.sqlite3 'SELECT v FROM t')" = 7 ]
+[ ! -e /data/db.sqlite3.new ]
+[ ! -e /data/restore-pending ]
+"""
+        expect_shell(image, script, f"restore handles {name} target", f"restore rejected {name} target")
 
 
-def check_restore_without_hot_copy(image: str) -> None:
-    """Without the hot copy there is nothing to swap, and guessing would lose data."""
-    container = scratch(image, f"restore-unarmed-{os.getpid()}")
-    shell_in(
-        container,
-        "mkdir -p /data\n"
-        'printf "stale-database" > /data/db.sqlite3\n'
-        "touch /data/restore-pending\n",
-    )
-    shell_in(container, "/entrypoint.sh true")
-    content = exec_in(container, "cat", "/data/db.sqlite3", check=False).stdout.strip()
-    marker_left = exec_in(container, "test", "-e", "/data/restore-pending", check=False).returncode == 0
-    if content == "stale-database" and marker_left:
-        suite.ok("an armed restore without backup.bak leaves the database alone")
-        return
-    suite.bad("an armed restore without backup.bak changed the database")
-    print(f"content={content} marker_left={marker_left}", file=sys.stderr)
-    suite.report()
+def check_restore_rejections(image: str) -> None:
+    """Every rejected database must preserve the live bytes and the pending marker."""
+    for reason in ("missing", "corrupt", "schema", "mixed", "source_link", "target_link", "directory"):
+        script = f"reason={reason}\n" + rf"""
+sqlite3 /tmp/live 'CREATE TABLE t(v); INSERT INTO t VALUES(2);'
+cp /tmp/live /data/db.sqlite3
+sqlite3 /data/backup.bak "{RESTORE_SQL}"
+case "$reason" in
+    missing) rm /data/backup.bak ;;
+    corrupt) printf corrupt >/data/backup.bak ;;
+    schema) sqlite3 /data/backup.bak 'DROP TABLE users;' ;;
+    mixed)
+        mkdir /stub
+        printf '%s\n' '#!/bin/sh' 'printf "ok\nCHECK failed\n"' >/stub/sqlite3
+        chmod +x /stub/sqlite3 ;;
+    source_link) mv /data/backup.bak /tmp/hot; ln -s /tmp/hot /data/backup.bak ;;
+    target_link) mv /data/db.sqlite3 /tmp/target; ln -s /tmp/target /data/db.sqlite3 ;;
+    directory) rm /data/db.sqlite3; mkdir /data/db.sqlite3; cp /tmp/live /data/db.sqlite3/evidence ;;
+esac
+touch /data/restore-pending
+PATH="/stub:$PATH" /entrypoint.sh echo started >/tmp/start 2>/tmp/log
+grep -qx started /tmp/start
+[ -f /data/restore-pending ]
+[ ! -e /data/db.sqlite3.new ]
+case "$reason" in
+    mixed|schema|corrupt) grep -q 'not a readable database' /tmp/log ;;
+    source_link) [ -L /data/backup.bak ]; grep -q 'refusing symlinked' /tmp/log ;;
+    target_link|directory)
+        grep -q '/data/db.sqlite3 is not a regular file' /tmp/log
+        [ -f /data/backup.bak ]
+        [ ! -e /data/db.sqlite3/db.sqlite3.new ] ;;
+esac
+if [ "$reason" = directory ]; then
+    cmp /tmp/live /data/db.sqlite3/evidence
+else
+    if [ "$reason" = target_link ]; then [ -L /data/db.sqlite3 ]; fi
+    cmp /tmp/live /data/db.sqlite3
+    [ "$(sqlite3 -readonly /data/db.sqlite3 'SELECT v FROM t')" = 2 ]
+fi
+"""
+        expect_shell(image, script, f"restore refuses {reason}", f"restore mishandled {reason}")
 
 
-def check_restore_with_corrupt_hot_copy(image: str) -> None:
-    """A hot copy that is not a database must not replace a working one."""
-    container = scratch(image, f"restore-corrupt-{os.getpid()}")
-    shell_in(
-        container,
-        "mkdir -p /data\n"
-        'printf "not-a-database" > /data/backup.bak\n'
-        'sqlite3 /data/db.sqlite3 "CREATE TABLE t(v); INSERT INTO t VALUES(1);"\n'
-        "touch /data/restore-pending\n",
-    )
-    started = exec_in(container, "/entrypoint.sh", "echo", "started", check=False).stdout
-    value = exec_in(container, "sqlite3", "/data/db.sqlite3", "SELECT v FROM t", check=False).stdout.strip()
-    marker_left = exec_in(container, "test", "-e", "/data/restore-pending", check=False).returncode == 0
-    if value == "1" and marker_left and "started" in started:
-        suite.ok("an armed restore with an unreadable hot copy leaves the database alone")
-        return
-    suite.bad("a corrupt backup.bak replaced the live database")
-    print(f"value={value} marker_left={marker_left} started={started.strip()}", file=sys.stderr)
-    suite.report()
-
-
-def check_restore_rejects_non_ok_integrity_output(image: str) -> None:
-    """Only an integrity result of exactly `ok` may replace the live database."""
-    container = scratch(image, f"restore-integrity-{os.getpid()}")
-    shell_in(
-        container,
-        "mkdir -p /data /stub\n"
-        'real="$(command -v sqlite3)"\n'
-        "printf '%b' '#!/bin/sh\\ncase \"$*\" in *\"PRAGMA integrity_check\"*) printf \"ok\\\\nCHECK constraint failed in t\\\\n\"; exit 0 ;; esac\\nexec '\"$real\"' \"$@\"\\n' > /stub/sqlite3\n"
-        "chmod +x /stub/sqlite3\n"
-        'sqlite3 /data/backup.bak "CREATE TABLE t(v); INSERT INTO t VALUES(7);"\n'
-        'sqlite3 /data/db.sqlite3 "CREATE TABLE t(v); INSERT INTO t VALUES(2);"\n'
-        "cp /data/db.sqlite3 /tmp/live-before\n"
-        "touch /data/restore-pending\n",
-    )
-    started = shell_in(
-        container, 'PATH="/stub:$PATH" /entrypoint.sh echo started', check=False
-    )
-    unchanged = (
-        exec_in(
-            container,
-            "cmp",
-            "-s",
-            "/data/db.sqlite3",
-            "/tmp/live-before",
-            check=False,
-        ).returncode
-        == 0
-    )
-    value = exec_in(
-        container, "sqlite3", "/data/db.sqlite3", "SELECT v FROM t", check=False
-    ).stdout.strip()
-    marker_left = (
-        exec_in(container, "test", "-e", "/data/restore-pending", check=False).returncode
-        == 0
-    )
-    scratch_left = (
-        exec_in(container, "test", "-e", "/data/db.sqlite3.new", check=False).returncode
-        == 0
-    )
-    if (
-        started.returncode == 0
-        and "started" in started.stdout
-        and "not a readable database" in combined(started)
-        and unchanged
-        and value == "2"
-        and marker_left
-        and not scratch_left
-    ):
-        suite.ok("a non-ok restore integrity result keeps the live database")
-        return
-    suite.bad("a mixed integrity result was accepted as a healthy restore")
-    print(
-        f"rc={started.returncode} unchanged={unchanged} value={value} "
-        f"marker_left={marker_left} scratch_left={scratch_left}",
-        file=sys.stderr,
-    )
-    print(combined(started), file=sys.stderr)
-    suite.report()
-
-
-def check_restore_rejects_symlinked_hot_copy(image: str) -> None:
-    """A restore input link must not make the root entrypoint read outside /data."""
-    container = scratch(image, f"restore-symlink-{os.getpid()}")
-    shell_in(
-        container,
-        "mkdir -p /data /target\n"
-        'sqlite3 /target/outside.sqlite3 "CREATE TABLE t(v); INSERT INTO t VALUES(9);"\n'
-        'sqlite3 /data/db.sqlite3 "CREATE TABLE t(v); INSERT INTO t VALUES(2);"\n'
-        "ln -s /target/outside.sqlite3 /data/backup.bak\n"
-        "touch /data/restore-pending\n",
-    )
-    started = shell_in(container, "/entrypoint.sh echo started", check=False)
-    value = exec_in(container, "sqlite3", "/data/db.sqlite3", "SELECT v FROM t", check=False).stdout.strip()
-    marker_left = exec_in(container, "test", "-e", "/data/restore-pending", check=False).returncode == 0
-    link_left = exec_in(container, "test", "-L", "/data/backup.bak", check=False).returncode == 0
-    if (
-        started.returncode == 0
-        and "started" in started.stdout
-        and value == "2"
-        and marker_left
-        and link_left
-    ):
-        suite.ok("a symlinked restore hot copy is refused without touching the database")
-        return
-    suite.bad("a symlinked restore hot copy replaced the live database")
-    print(
-        f"rc={started.returncode} value={value} marker_left={marker_left} link_left={link_left}",
-        file=sys.stderr,
-    )
-    suite.report()
-
-
-def check_restore_rejects_directory_destination(image: str) -> None:
-    """A directory at the live database path must not become a restore target."""
-    container = scratch(image, f"restore-dir-{os.getpid()}")
-    shell_in(
-        container,
-        "mkdir -p /data/db.sqlite3\n"
-        'printf "live-directory" > /data/db.sqlite3/evidence\n'
-        'sqlite3 /data/backup.bak "CREATE TABLE t(v); INSERT INTO t VALUES(7);"\n'
-        "touch /data/restore-pending\n",
-    )
-    started = shell_in(container, "/entrypoint.sh echo started", check=False)
-    directory_left = exec_in(container, "test", "-d", "/data/db.sqlite3", check=False).returncode == 0
-    evidence = exec_in(container, "cat", "/data/db.sqlite3/evidence", check=False).stdout.strip()
-    marker_left = exec_in(container, "test", "-e", "/data/restore-pending", check=False).returncode == 0
-    scratch_left = exec_in(container, "test", "-e", "/data/db.sqlite3.new", check=False).returncode == 0
-    nested_scratch_left = exec_in(container, "test", "-e", "/data/db.sqlite3/db.sqlite3.new", check=False).returncode == 0
-    backup_left = exec_in(container, "test", "-f", "/data/backup.bak", check=False).returncode == 0
-    output = combined(started)
-
-    if (
-        started.returncode == 0
-        and "started" in started.stdout
-        and directory_left
-        and evidence == "live-directory"
-        and marker_left
-        and not scratch_left
-        and not nested_scratch_left
-        and backup_left
-        and "/data/db.sqlite3 is not a regular file" in output
-    ):
-        suite.ok("a directory at the database path is refused without a false success")
-        return
-    suite.bad("a directory at the database path was treated as a restored database")
-    print(
-        f"rc={started.returncode} directory_left={directory_left} evidence={evidence!r} "
-        f"marker_left={marker_left} scratch_left={scratch_left} "
-        f"nested_scratch_left={nested_scratch_left} backup_left={backup_left}\n{output}",
-        file=sys.stderr,
-    )
-    suite.report()
-
-
-def check_restore_rejects_symlinked_destination(image: str) -> None:
-    """A link at the live database path must not redirect the restore."""
-    container = scratch(image, f"restore-target-link-{os.getpid()}")
-    shell_in(
-        container,
-        "mkdir -p /data /target\n"
-        'sqlite3 /target/live.sqlite3 "CREATE TABLE t(v); INSERT INTO t VALUES(2);"\n'
-        "ln -s /target/live.sqlite3 /data/db.sqlite3\n"
-        'sqlite3 /data/backup.bak "CREATE TABLE t(v); INSERT INTO t VALUES(7);"\n'
-        "touch /data/restore-pending\n",
-    )
-    started = shell_in(container, "/entrypoint.sh echo started", check=False)
-    link_left = exec_in(container, "test", "-L", "/data/db.sqlite3", check=False).returncode == 0
-    value = exec_in(container, "sqlite3", "/target/live.sqlite3", "SELECT v FROM t", check=False).stdout.strip()
-    marker_left = exec_in(container, "test", "-e", "/data/restore-pending", check=False).returncode == 0
-    scratch_left = exec_in(container, "test", "-e", "/data/db.sqlite3.new", check=False).returncode == 0
-    backup_left = exec_in(container, "test", "-f", "/data/backup.bak", check=False).returncode == 0
-    output = combined(started)
-
-    if (
-        started.returncode == 0
-        and "started" in started.stdout
-        and link_left
-        and value == "2"
-        and marker_left
-        and not scratch_left
-        and backup_left
-        and "/data/db.sqlite3 is not a regular file" in output
-    ):
-        suite.ok("a symlink at the database path is refused without redirecting the restore")
-        return
-    suite.bad("a symlink at the database path redirected or replaced the restore target")
-    print(
-        f"rc={started.returncode} link_left={link_left} value={value} "
-        f"marker_left={marker_left} scratch_left={scratch_left} backup_left={backup_left}\n{output}",
-        file=sys.stderr,
-    )
-    suite.report()
-
-
-def check_restore_allows_missing_destination(image: str) -> None:
-    """A missing live database is a valid target for the pending restore."""
-    container = scratch(image, f"restore-missing-target-{os.getpid()}")
-    shell_in(
-        container,
-        "mkdir -p /data\n"
-        'sqlite3 /data/backup.bak "CREATE TABLE t(v); INSERT INTO t VALUES(7);"\n'
-        "touch /data/restore-pending\n",
-    )
-    started = shell_in(container, "/entrypoint.sh echo started", check=False)
-    value = exec_in(container, "sqlite3", "/data/db.sqlite3", "SELECT v FROM t", check=False).stdout.strip()
-    marker_left = exec_in(container, "test", "-e", "/data/restore-pending", check=False).returncode == 0
-    scratch_left = exec_in(container, "test", "-e", "/data/db.sqlite3.new", check=False).returncode == 0
-
-    if (
-        started.returncode == 0
-        and "started" in started.stdout
-        and value == "7"
-        and not marker_left
-        and not scratch_left
-    ):
-        suite.ok("a pending restore still accepts a missing database path")
-        return
-    suite.bad("a pending restore refused a missing database path")
-    print(
-        f"rc={started.returncode} value={value} marker_left={marker_left} scratch_left={scratch_left}\n"
-        f"{combined(started)}",
-        file=sys.stderr,
-    )
-    suite.report()
-
-
-def check_restore_clears_stale_scratch_directory(image: str) -> None:
-    """A stale reserved scratch path must not crash-loop the entrypoint."""
-    container = scratch(image, f"restore-stale-scratch-{os.getpid()}")
-    shell_in(
-        container,
-        "mkdir -p /data/db.sqlite3.new/nested\n"
-        'printf "stale" > /data/db.sqlite3.new/nested/file\n'
-        'sqlite3 /data/backup.bak "CREATE TABLE t(v); INSERT INTO t VALUES(7);"\n'
-        'sqlite3 /data/db.sqlite3 "CREATE TABLE t(v); INSERT INTO t VALUES(2);"\n'
-        "touch /data/restore-pending\n",
-    )
-    started = shell_in(container, "/entrypoint.sh echo started", check=False)
-    value = exec_in(container, "sqlite3", "/data/db.sqlite3", "SELECT v FROM t", check=False).stdout.strip()
-    marker_left = exec_in(container, "test", "-e", "/data/restore-pending", check=False).returncode == 0
-    scratch_left = exec_in(container, "test", "-e", "/data/db.sqlite3.new", check=False).returncode == 0
-    if (
-        started.returncode == 0
-        and "started" in started.stdout
-        and value == "7"
-        and not marker_left
-        and not scratch_left
-    ):
-        suite.ok("a stale restore scratch directory is cleared before the swap")
-        return
-    suite.bad("a stale restore scratch path prevented the pending restore")
-    print(
-        f"rc={started.returncode} value={value} marker_left={marker_left} scratch_left={scratch_left}",
-        file=sys.stderr,
-    )
-    suite.report()
-
-
-def check_restore_copy_failure(image: str) -> None:
-    """A full volume must not leave the machine without a database at all."""
-    container = scratch(image, f"restore-copyfail-{os.getpid()}")
-    shell_in(
-        container,
-        "mkdir -p /data /stub\n"
-        'printf "#!/bin/sh\\nexit 1\\n" > /stub/cp\n'
-        "chmod +x /stub/cp\n"
-        'sqlite3 /data/backup.bak "CREATE TABLE t(v); INSERT INTO t VALUES(7);"\n'
-        'sqlite3 /data/db.sqlite3 "CREATE TABLE t(v); INSERT INTO t VALUES(2);"\n'
-        "touch /data/restore-pending\n",
-    )
-    shell_in(container, 'PATH="/stub:$PATH" /entrypoint.sh true', check=False)
-    value = exec_in(container, "sqlite3", "/data/db.sqlite3", "SELECT v FROM t", check=False).stdout.strip()
-    marker_left = exec_in(container, "test", "-e", "/data/restore-pending", check=False).returncode == 0
-    if value == "2" and marker_left:
-        suite.ok("a failed restore copy leaves the live database in place")
-        return
-    suite.bad("a failed restore copy destroyed the live database")
-    print(f"value={value} marker_left={marker_left}", file=sys.stderr)
-    suite.report()
-
-
-def check_restore_chown_failure(image: str) -> None:
-    """A failed chown is a pre-swap failure, exactly like a failed copy.
-
-    The entrypoint runs with `set -e`, so an unguarded chown aborted it: the
-    machine exited instead of keeping the database it had and starting, which
-    crash-loops on a restore that cannot be applied.
-    """
-    container = scratch(image, f"restore-chownfail-{os.getpid()}")
-    # Fail only for the scratch copy the swap creates, so the ownership fixes the
-    # entrypoint makes on /data and /app still succeed. `%b` turns the escapes
-    # into newlines and the single-quoted section keeps `$*` literal for the stub.
-    shell_in(
-        container,
-        "mkdir -p /data /stub\n"
-        'real="$(command -v chown)"\n'
-        "printf '%b' '#!/bin/sh\\ncase \"$*\" in *db.sqlite3.new*) exit 1 ;; esac\\nexec '\"$real\"' $*\\n' > /stub/chown\n"
-        "chmod +x /stub/chown\n"
-        'sqlite3 /data/backup.bak "CREATE TABLE t(v); INSERT INTO t VALUES(7);"\n'
-        'sqlite3 /data/db.sqlite3 "CREATE TABLE t(v); INSERT INTO t VALUES(2);"\n'
-        "touch /data/restore-pending\n",
-    )
-    started = shell_in(container, 'PATH="/stub:$PATH" /entrypoint.sh echo started', check=False)
-    value = exec_in(container, "sqlite3", "/data/db.sqlite3", "SELECT v FROM t", check=False).stdout.strip()
-    marker_left = exec_in(container, "test", "-e", "/data/restore-pending", check=False).returncode == 0
-    scratch_left = exec_in(container, "test", "-e", "/data/db.sqlite3.new", check=False).returncode == 0
-    if (
-        started.returncode == 0
-        and "started" in started.stdout
-        and value == "2"
-        and marker_left
-        and not scratch_left
-    ):
-        suite.ok("a failed restore chown keeps the database and still starts the app")
-        return
-    suite.bad("a failed restore chown aborted the entrypoint instead of starting the app")
-    print(
-        f"rc={started.returncode} stdout={started.stdout.strip()!r} value={value} "
-        f"marker_left={marker_left} scratch_left={scratch_left}",
-        file=sys.stderr,
-    )
-    suite.report()
+def check_restore_io_failures(image: str) -> None:
+    """Force each pre-swap operation to fail and prove the original bytes survive."""
+    for command in ("cp", "chown", "mv"):
+        script = f"command={command}\n" + rf"""
+mkdir /stub
+sqlite3 /data/db.sqlite3 "CREATE TABLE t(v); INSERT INTO t VALUES(2);"
+cp /data/db.sqlite3 /tmp/live-before
+sqlite3 /data/backup.bak "{RESTORE_SQL}"
+printf live-wal >/data/db.sqlite3-wal
+printf live-shm >/data/db.sqlite3-shm
+touch /data/restore-pending
+real=$(command -v "$command")
+cat >/stub/"$command" <<'EOF'
+#!/bin/sh
+case "$*" in *db.sqlite3.new*) touch /tmp/forced-failure; exit 1 ;; esac
+exec "$real" "$@"
+EOF
+chmod +x /stub/"$command"
+real="$real" PATH="/stub:$PATH" /entrypoint.sh echo started >/tmp/start
+[ -e /tmp/forced-failure ]
+grep -qx started /tmp/start
+cmp /data/db.sqlite3 /tmp/live-before
+[ "$(cat /data/db.sqlite3-wal)" = live-wal ]
+[ "$(cat /data/db.sqlite3-shm)" = live-shm ]
+[ -f /data/restore-pending ]
+[ ! -e /data/db.sqlite3.new ]
+"""
+        expect_shell(image, script, f"restore preserves data after failed {command}", f"failed {command} mishandled")
 
 
 def check_restore_drill_bind_policy(image: str) -> None:
@@ -1614,32 +1447,25 @@ def check_restore_drill_bind_policy(image: str) -> None:
         print(access_log(container), file=sys.stderr)
         suite.report()
 
-    fixture_dir = Path(tempfile.mkdtemp(prefix="restore-policy-key-"))
-    temp_dirs.append(fixture_dir)
-    private_key = fixture_dir / "rsa_key.pem"
-    run(
-        "openssl",
-        "genpkey",
-        "-algorithm",
-        "RSA",
-        "-pkeyopt",
-        "rsa_keygen_bits:2048",
-        "-out",
-        str(private_key),
-    )
-    docker("cp", str(private_key), f"{container}:/data/rsa_key.pem")
-
     script = r"""
 set -eu
 rm -rf /tmp/restore-policy-repo /tmp/drill-runtime-env /tmp/drill.log /tmp/backup.log
 mkdir /tmp/restore-policy-repo
 chown vaultwarden:vaultwarden /tmp/restore-policy-repo
+export RESTIC_LOG_DIR=/data/custom-logs
+mkdir "$RESTIC_LOG_DIR"
+chown vaultwarden:vaultwarden "$RESTIC_LOG_DIR"
+touch "$RESTIC_LOG_DIR/fixture.log"
 chown vaultwarden:vaultwarden /data/rsa_key.pem
 RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/restore-policy-repo \
     /restic.sh backup >/tmp/backup.log 2>&1
+grep -qx state=ok /data/backup-status.txt
+cp /data/backup-status.txt /tmp/previous-status
+cp /data/backup.bak /tmp/previous-copy
 mv /vaultwarden /vaultwarden.real
 cat > /vaultwarden <<'EOF'
 #!/bin/sh
+[ -z "${DATABASE_URL:-}${ADMIN_TOKEN:-}${SMTP_HOST:-}${RESTIC_REPOSITORY:-}${ATTACHMENTS_FOLDER:-}" ] || exit 1
 printf 'ROCKET_ADDRESS=%s\nCONFIG_FILE=%s\n' \
     "${ROCKET_ADDRESS:-}" "${CONFIG_FILE:-}" > /tmp/drill-runtime-env
 if [ -n "${CONFIG_FILE:-}" ] \
@@ -1652,32 +1478,55 @@ exec /vaultwarden.real "$@"
 EOF
 chmod +x /vaultwarden
 RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/restore-policy-repo \
+    DATABASE_URL=/tmp/must-not-open ADMIN_TOKEN=fixture SMTP_HOST=smtp.invalid ATTACHMENTS_FOLDER=/data \
     /restic.sh restore-test >/tmp/drill.log 2>&1
+cmp /data/backup-status.txt /tmp/previous-status
+cmp /data/backup.bak /tmp/previous-copy
+[ ! -e /tmp/must-not-open ]
+[ -z "$(find /tmp -maxdepth 1 -name 'restic-restore.*')" ]
 grep -qx 'ROCKET_ADDRESS=127.0.0.1' /tmp/drill-runtime-env
 grep -qx 'SIGNUPS_DISABLED=true' /tmp/drill-runtime-env
+# In this disposable container only, install a real snapshot and verify the pending copy.
+rm /data/backup.bak "$RESTIC_LOG_DIR/fixture.log"
+RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/restore-policy-repo RESTORE_CONFIRM=yes \
+    /restic.sh restore latest >/tmp/install.log 2>&1
+[ ! -e "$RESTIC_LOG_DIR/fixture.log" ]
+cmp /data/backup-status.txt /tmp/previous-status
+cmp /data/backup.bak /tmp/previous-copy
+[ -f /data/restore-pending ]
+[ -z "$(find /tmp -maxdepth 1 -name 'restic-restore.*')" ]
 """
-    result = docker(
-        "exec",
-        container,
-        "sh",
-        "-c",
-        script,
-        check=False,
-    )
+    result = shell_in(container, script, check=False)
     if result.returncode == 0:
-        suite.ok("the restore drill is loopback-only and refuses new signups")
+        suite.ok("the restore drill isolates the database, environment and network listener")
     else:
-        suite.bad("the restore drill is reachable beyond loopback or permits new signups")
+        suite.bad("restore drill isolation or cold start failed")
         print(combined(result), file=sys.stderr)
-        logs = docker(
-            "exec",
-            container,
-            "sh",
-            "-c",
-            "cat /tmp/drill.log /tmp/backup.log",
-            check=False,
-        )
-        print(logs.stdout, file=sys.stderr)
+        print(shell_in(container, "cat /tmp/drill.log /tmp/backup.log", check=False).stdout, file=sys.stderr)
+
+
+def check_config_overrides(image: str) -> None:
+    script = r"""
+cd /data
+check() { /bin/bash -ec '. /entrypoint/config.sh; check_signup_override'; }
+check
+for doc in '{}' '{"other":{"signups_allowed":false}}'; do
+    printf '%s' "$doc" >config.json
+    check
+done
+for doc in '[]' 'invalid' '' '{"signups_allowed":false}' '{"signups_\u0061llowed":true}'; do
+    printf '%s' "$doc" >config.json
+    if check; then exit 1; fi
+done
+printf '%s' '{"admin_token":"private-test","smtp_host":"private-test","signups_allowed":false}' >config.json
+/entrypoint.sh true >/tmp/output 2>&1
+grep -Fq 'admin_token, signups_allowed, smtp_host' /tmp/output
+if grep -q private-test /tmp/output; then exit 1; fi
+[ "$(stat -c '%U:%a' config.json)" = vaultwarden:600 ]
+ln -sf /dev/null config.json
+if check; then exit 1; fi
+"""
+    expect_shell(image, script, "signup checks use top-level JSON keys", "unsafe configuration override handling")
 
 
 def check_entrypoint_symlink_safety(image: str) -> None:
@@ -1759,184 +1608,60 @@ def check_legacy_mail_log_removed(image: str) -> None:
         print(combined(started), file=sys.stderr)
 
 
-def check_restore_swap_failure(image: str) -> None:
-    """A rename that fails must not take the live write-ahead log with it.
-
-    The old order deleted db.sqlite3-wal and db.sqlite3-shm before the rename.
-    When the rename then failed, the machine kept the old database but lost the
-    log that held its committed transactions, so "leaving the database alone"
-    was only half true.
-    """
-    container = scratch(image, f"restore-swapfail-{os.getpid()}")
-    shell_in(
-        container,
-        "mkdir -p /data /stub\n"
-        'printf "#!/bin/sh\\nexit 1\\n" > /stub/mv\n'
-        "chmod +x /stub/mv\n"
-        'sqlite3 /data/backup.bak "CREATE TABLE t(v); INSERT INTO t VALUES(7);"\n'
-        'sqlite3 /data/db.sqlite3 "CREATE TABLE t(v); INSERT INTO t VALUES(2);"\n'
-        "cp /data/db.sqlite3 /tmp/live-before\n"
-        'printf "live-wal" > /data/db.sqlite3-wal\n'
-        'printf "live-shm" > /data/db.sqlite3-shm\n'
-        "touch /data/restore-pending\n",
-    )
-    shell_in(container, 'PATH="/stub:$PATH" /entrypoint.sh true', check=False)
-    # cmp, not sqlite3: the point of the case is that the file is untouched, and
-    # a deliberately invalid WAL must not be what decides the assertion.
-    unchanged = exec_in(container, "cmp", "-s", "/data/db.sqlite3", "/tmp/live-before", check=False).returncode == 0
-    wal_left = exec_in(container, "test", "-e", "/data/db.sqlite3-wal", check=False).returncode == 0
-    shm_left = exec_in(container, "test", "-e", "/data/db.sqlite3-shm", check=False).returncode == 0
-    marker_left = exec_in(container, "test", "-e", "/data/restore-pending", check=False).returncode == 0
-    scratch_left = exec_in(container, "test", "-e", "/data/db.sqlite3.new", check=False).returncode == 0
-    if unchanged and wal_left and shm_left and marker_left and not scratch_left:
-        suite.ok("a failed restore swap keeps the live write-ahead log")
-        return
-    suite.bad("a failed restore swap removed the live write-ahead log")
-    print(
-        f"unchanged={unchanged} wal_left={wal_left} shm_left={shm_left} "
-        f"marker_left={marker_left} scratch_left={scratch_left}",
-        file=sys.stderr,
-    )
-    suite.report()
-
-
 def check_restore_unsafe_sidecar(image: str) -> None:
-    """A malformed old WAL must not be replaced or abort the entrypoint."""
-    container = scratch(image, f"restore-sidecar-{os.getpid()}")
-    shell_in(
-        container,
-        "mkdir -p /data/db.sqlite3-wal\n"
-        'sqlite3 /data/db.sqlite3 "CREATE TABLE t(v); INSERT INTO t VALUES(2);"\n'
-        "cp /data/db.sqlite3 /tmp/live-before\n"
-        'sqlite3 /data/backup.bak "CREATE TABLE t(v); INSERT INTO t VALUES(7);"\n'
-        'printf evidence > /data/db.sqlite3-wal/keep\n'
-        "touch /data/restore-pending\n",
-    )
-    started = shell_in(container, "/entrypoint.sh true", check=False)
-    unchanged = exec_in(container, "cmp", "-s", "/data/db.sqlite3", "/tmp/live-before", check=False).returncode == 0
-    marker_left = exec_in(container, "test", "-e", "/data/restore-pending", check=False).returncode == 0
-    sidecar_left = exec_in(container, "test", "-d", "/data/db.sqlite3-wal", check=False).returncode == 0
-    scratch_left = exec_in(container, "test", "-e", "/data/db.sqlite3.new", check=False).returncode == 0
-
-    if started.returncode == 0 and unchanged and marker_left and sidecar_left and not scratch_left:
-        suite.ok("an unsafe old WAL is preserved without replacing the live database")
-        return
-    suite.bad("an unsafe old WAL was removed after the live database had been replaced")
-    print(
-        f"rc={started.returncode} unchanged={unchanged} marker_left={marker_left} "
-        f"sidecar_left={sidecar_left} scratch_left={scratch_left}",
-        file=sys.stderr,
-    )
-    print(combined(started), file=sys.stderr)
-    suite.report()
-
-
-def check_restore_unsafe_rollback_journal(image: str) -> None:
-    """A malformed rollback journal must block the swap before data is replaced."""
-    container = scratch(image, f"restore-journal-{os.getpid()}")
-    shell_in(
-        container,
-        "mkdir -p /data/db.sqlite3-journal\n"
-        'sqlite3 /data/db.sqlite3 "CREATE TABLE t(v); INSERT INTO t VALUES(2);"\n'
-        "cp /data/db.sqlite3 /tmp/live-before\n"
-        'sqlite3 /data/backup.bak "CREATE TABLE t(v); INSERT INTO t VALUES(7);"\n'
-        "printf evidence > /data/db.sqlite3-journal/keep\n"
-        "touch /data/restore-pending\n",
-    )
-    started = shell_in(container, "/entrypoint.sh true", check=False)
-    unchanged = exec_in(container, "cmp", "-s", "/data/db.sqlite3", "/tmp/live-before", check=False).returncode == 0
-    marker_left = exec_in(container, "test", "-e", "/data/restore-pending", check=False).returncode == 0
-    journal_left = exec_in(container, "test", "-d", "/data/db.sqlite3-journal", check=False).returncode == 0
-    scratch_left = exec_in(container, "test", "-e", "/data/db.sqlite3.new", check=False).returncode == 0
-
-    if started.returncode == 0 and unchanged and marker_left and journal_left and not scratch_left:
-        suite.ok("an unsafe rollback journal is preserved without replacing the live database")
-        return
-    suite.bad("an unsafe rollback journal was ignored after the live database had been replaced")
-    print(
-        f"rc={started.returncode} unchanged={unchanged} marker_left={marker_left} "
-        f"journal_left={journal_left} scratch_left={scratch_left}",
-        file=sys.stderr,
-    )
-    print(combined(started), file=sys.stderr)
-    suite.report()
-
-
-def check_restore_removes_sidecar_symlinks(image: str) -> None:
-    """The restore removes old sidecar links without touching their targets."""
-    container = scratch(image, f"restore-sidecar-links-{os.getpid()}")
-    shell_in(
-        container,
-        "mkdir -p /data /target\n"
-        'printf old-wal > /target/old-wal\n'
-        'printf old-shm > /target/old-shm\n'
-        'printf old-journal > /target/old-journal\n'
-        'sqlite3 /data/db.sqlite3 "CREATE TABLE t(v); INSERT INTO t VALUES(2);"\n'
-        'sqlite3 /data/backup.bak "CREATE TABLE t(v); INSERT INTO t VALUES(7);"\n'
-        "ln -s /target/old-wal /data/db.sqlite3-wal\n"
-        "ln -s /target/old-shm /data/db.sqlite3-shm\n"
-        "ln -s /target/old-journal /data/db.sqlite3-journal\n"
-        "touch /data/restore-pending\n",
-    )
-    started = shell_in(container, "/entrypoint.sh true", check=False)
-    value = exec_in(
-        container,
-        "sqlite3",
-        "/data/db.sqlite3",
-        "SELECT v FROM t",
-        check=False,
-    ).stdout.strip()
-    wal_link_left = exec_in(container, "test", "-L", "/data/db.sqlite3-wal", check=False).returncode == 0
-    shm_link_left = exec_in(container, "test", "-L", "/data/db.sqlite3-shm", check=False).returncode == 0
-    journal_link_left = exec_in(container, "test", "-L", "/data/db.sqlite3-journal", check=False).returncode == 0
-    wal_target = exec_in(container, "cat", "/target/old-wal", check=False).stdout.strip()
-    shm_target = exec_in(container, "cat", "/target/old-shm", check=False).stdout.strip()
-    journal_target = exec_in(container, "cat", "/target/old-journal", check=False).stdout.strip()
-    marker_left = exec_in(container, "test", "-e", "/data/restore-pending", check=False).returncode == 0
-
-    if (
-        started.returncode == 0
-        and value == "7"
-        and not wal_link_left
-        and not shm_link_left
-        and not journal_link_left
-        and wal_target == "old-wal"
-        and shm_target == "old-shm"
-        and journal_target == "old-journal"
-        and not marker_left
-    ):
-        suite.ok("old sidecar links are removed without touching their targets")
-        return
-    suite.bad("the restore changed a sidecar symlink target or kept the old link")
-    print(
-        f"rc={started.returncode} value={value} wal_link_left={wal_link_left} "
-        f"shm_link_left={shm_link_left} journal_link_left={journal_link_left} "
-        f"wal_target={wal_target!r} shm_target={shm_target!r} "
-        f"journal_target={journal_target!r} marker_left={marker_left}",
-        file=sys.stderr,
-    )
-    print(combined(started), file=sys.stderr)
-    suite.report()
+    for kind in ("wal", "journal", "shm"):
+        script = f"sidecar=/data/db.sqlite3-{kind}\n" + rf"""
+sqlite3 /data/db.sqlite3 "CREATE TABLE t(v); INSERT INTO t VALUES(2);"
+cp /data/db.sqlite3 /tmp/live-before
+sqlite3 /data/backup.bak "{RESTORE_SQL}"
+mkdir "$sidecar"
+printf evidence >"$sidecar/keep"
+touch /data/restore-pending
+/entrypoint.sh true
+cmp /data/db.sqlite3 /tmp/live-before
+[ "$(cat "$sidecar/keep")" = evidence ]
+[ -f /data/restore-pending ]
+[ ! -e /data/db.sqlite3.new ]
+"""
+        expect_shell(image, script, f"an unsafe {kind} blocks the swap", f"restore lost {kind} or database")
 
 
 def check_log_mode(image: str) -> None:
-    """The caller's umask must not decide whether a run log is world-readable."""
-    mode = docker(
-        "run",
-        "--rm",
-        "--entrypoint",
-        "sh",
-        image,
-        "-c",
-        "mkdir -p /data\n"
-        "umask 000\n"
-        "/entrypoint.sh true >/dev/null 2>&1\n"
-        "/restic.sh snapshots >/dev/null 2>&1\n"
-        'stat -c %a "$(ls -t /data/restic-logs/*.log | head -n 1)"\n',
-    ).stdout.strip()
-    suite.same("restic run logs stay private whatever umask the caller has", "600", mode)
-    if mode != "600":
-        suite.report()
+    script = r"""
+umask 000
+/entrypoint.sh true
+cd /data/restic-logs
+head -c 300 /dev/zero >old.log
+cp old.log new.log
+chown vaultwarden:vaultwarden ./*.log
+RESTIC_LOG_MAX_BYTES=350 RESTIC_LOG_DIR_MAX_BYTES=1000 BACKUP_MAX_USAGE_PERCENT=100 /restic.sh check-disk
+[ "$(wc -c <old.log)" -eq 300 ] && [ "$(wc -c <new.log)" -eq 300 ] || exit 1
+[ "$(stat -c %a [0-9]*.log)" = 600 ]
+rm -f *.log
+head -c 999 /dev/zero >old.log
+RESTIC_LOG_MAX_BYTES=1000 RESTIC_LOG_DIR_MAX_BYTES=1000 BACKUP_MAX_USAGE_PERCENT=100 /restic.sh check-disk
+[ ! -f old.log ]
+set -- [0-9]*.log
+[ "$#" = 1 ]
+[ "$(wc -c <"$1")" -le 1000 ]
+mkdir /tmp/bin
+printf '%s\n' '#!/bin/sh' 'if [ "$1" = snapshots ]; then printf "%s\n" "$MESSAGE"; fi' >/tmp/bin/restic
+chmod +x /tmp/bin/restic
+export PATH="/tmp/bin:$PATH" RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo
+MESSAGE=-n /restic.sh snapshots >/tmp/output
+grep -Fxq -- '-n' /tmp/output
+MESSAGE='abcd1234  abcdefabcdef  files' /restic.sh snapshots >/tmp/output
+grep -Fq '[redacted-fly-machine-host]' /tmp/output
+if grep -Fq 'abcdefabcdef' /tmp/output ./*.log; then exit 1; fi
+rm ./*.log
+printf '%s\n' '#!/bin/sh' 'echo 20260101_000000' >/tmp/bin/date
+chmod +x /tmp/bin/date
+for _ in 1 2; do BACKUP_MAX_USAGE_PERCENT=100 /restic.sh check-disk; done
+set -- ./*.log
+[ "$#" -eq 2 ]
+for file do [ "$(wc -l <"$file")" -eq 1 ]; done
+"""
+    expect_shell(image, script, "logs remain private and are counted once", "incorrect log mode or early eviction")
 
 
 def main() -> int:
@@ -1975,13 +1700,16 @@ def main() -> int:
 
     check_apk_stub(work, image)
     check_invalid_restart_delay(image)
+    check_restart_limit(image)
     check_invalid_addresses(image)
     check_services_requires_unprivileged_user(image)
     check_timeout_process_group_cleanup(image)
     check_backup_lock_error(image)
+    check_backup_transitions(image)
     check_freshness_uptime_read_failure(image)
     check_telegram_error_redaction(image)
     check_snapshot_argument_boundaries(image)
+    check_backup_sources(image)
     check_sqlite_integrity_contract(image)
     check_restic_output_and_limit_failures(image)
     check_log_rotation_failure(image)
@@ -1990,24 +1718,14 @@ def main() -> int:
     check_app_exit_stops_stack(image)
     check_required_tools(image)
     check_smtp_delivery(work, image)
-    check_restore_swap(image)
-    check_restore_without_hot_copy(image)
-    check_restore_with_corrupt_hot_copy(image)
-    check_restore_rejects_non_ok_integrity_output(image)
-    check_restore_rejects_symlinked_hot_copy(image)
-    check_restore_rejects_directory_destination(image)
-    check_restore_rejects_symlinked_destination(image)
-    check_restore_allows_missing_destination(image)
-    check_restore_clears_stale_scratch_directory(image)
-    check_restore_copy_failure(image)
-    check_restore_chown_failure(image)
+    check_restore_rejections(image)
+    check_restore_targets(image)
+    check_restore_io_failures(image)
     check_restore_drill_bind_policy(image)
+    check_config_overrides(image)
     check_entrypoint_symlink_safety(image)
     check_legacy_mail_log_removed(image)
-    check_restore_swap_failure(image)
     check_restore_unsafe_sidecar(image)
-    check_restore_unsafe_rollback_journal(image)
-    check_restore_removes_sidecar_symlinks(image)
     check_log_mode(image)
 
     suite.report()

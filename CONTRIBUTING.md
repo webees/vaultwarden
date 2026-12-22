@@ -2,14 +2,18 @@
 
 ## Before Changing Code
 
-Open an issue for behavior changes or security-sensitive work. Keep deployment-specific identifiers, generated files, and temporary output out of the repository.
+For security concerns, follow [private reporting](SECURITY.md#reporting) first.
+Open a public issue for other behavior changes.
 
-Use a `codex/` feature branch. Commit messages and pull requests must be in English and should explain the defect, the minimal fix, and the verification performed.
-Runtime code belongs in `scripts/container/` and repository automation belongs in `scripts/ci/`; do not place executable files directly under `scripts/`.
+Use a `codex/` feature branch. Write commits and pull requests in English. Explain the problem,
+the smallest fix and how you verified it. Put runtime scripts in `scripts/container/`, which the
+Dockerfile copies into the image. Keep automation in `scripts/ci/`, outside the build context.
+Keep executables out of the top level of `scripts/`.
 
 ## Required Checks
 
-Run the relevant checks before opening a pull request:
+Run the relevant checks from the repository root before opening a pull request. The
+[Validate workflow](.github/workflows/validate.yml) also checks workflow syntax and SMTP configuration.
 
 ```bash
 shellcheck scripts/container/*.sh scripts/container/entrypoint/*.sh
@@ -21,9 +25,19 @@ PYTHONDONTWRITEBYTECODE=1 TMPDIR=/tmp python3 tests/runtime_smoke.py vaultwarden
 PYTHONDONTWRITEBYTECODE=1 TMPDIR=/tmp python3 tests/performance.py vaultwarden:local
 ```
 
-Changes to startup, Caddy, backups, restore, notifications, or image contents also require runtime smoke coverage. Tests must prove accepted and rejected paths, failure behavior, side effects, and temporary-file cleanup.
-Documentation changes must keep commands, defaults, file paths, and security boundaries aligned with the implementation.
+Cover changes to startup, Caddy, backups, restores, notifications or image contents in the runtime
+smoke suite. Test accepted and rejected inputs, failure behavior, side effects and cleanup.
+Check documented commands, defaults, paths and permissions against the implementation.
+
+To compare images on one host, run `tests/performance.py` twice. Append `--write-baseline` and a
+path under `/tmp` for the reference image. Use `--baseline` with that path for the candidate.
 
 ## Pull Requests
 
-Keep the diff small and focused. Do not include credentials, production addresses, private logs, caches, generated reports, or unrelated refactors. Address review findings with new commits or a clearly documented force-with-lease update; do not bypass required checks.
+Keep the diff focused. Exclude credentials, deployment identifiers, private logs, generated files,
+caches and unrelated refactors. Address review findings with new commits or document any
+`--force-with-lease` update. Run all required checks.
+
+[Dependabot](.github/dependabot.yml) checks GitHub Actions daily. The dependency workflow uses
+`pull_request_target` to validate pin changes against the trusted base revision. Only changes to
+the same action's commit SHA and accompanying version comment qualify for automatic merge.

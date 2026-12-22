@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+from contextlib import chdir, redirect_stderr
 import io
 import ipaddress
+import os
 from pathlib import Path
 import stat
 import sys
@@ -14,348 +16,289 @@ from unittest import mock
 from urllib.error import HTTPError
 
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(REPO_ROOT / "scripts" / "ci"))
-
-import cloudflare_ranges  # noqa: E402
-
-
-def ipv4(value: int, prefix: int = 24) -> str:
-    return str(ipaddress.ip_network((value, prefix), strict=True))
+TEST_DIR = Path(__file__).resolve().parent
+REPO_ROOT = TEST_DIR.parent
+SCRIPT = REPO_ROOT / "scripts/ci/cloudflare_ranges.py"
+with mock.patch.object(sys, "path", [str(SCRIPT.parent), str(TEST_DIR), *sys.path]):
+    import cloudflare_ranges
+    from test_recurring_gate import load_mutated_module
 
 
-def ipv6(value: int, prefix: int = 32) -> str:
-    return str(ipaddress.ip_network((value, prefix), strict=True))
+def ipv4_ranges(count: int) -> tuple[str, ...]:
+    return tuple(f"1.0.{index}.0/24" for index in range(count))
 
 
-def write_ranges(path: Path, ipv4_ranges: list[str], ipv6_ranges: list[str]) -> None:
-    body = "# test ranges\n" + "\n".join(
-        f"client_ip {value}" for value in ipv4_ranges + ipv6_ranges
-    )
-    path.write_text(body + "\n", encoding="utf-8")
+IPV4 = ipv4_ranges(15)
+IPV6_ALL = tuple(f"2400:{0xcb00 + index:04x}::/32" for index in range(11))
+IPV6 = IPV6_ALL[:7]
+MORE_IPV4 = (*IPV4, str(ipaddress.ip_network((0x02000000, 24))))
+MORE_IPV6 = IPV6_ALL[:8]
+V4_URL = "https://v4.invalid"
+V6_URL = "https://v6.invalid"
+HEADER = "# test ranges\n"
+
+
+def upstream(networks: tuple[str, ...]) -> str:
+    return "".join(f"{value}\n" for value in networks)
+
+
+def rules(ipv4: tuple[str, ...], ipv6: tuple[str, ...]) -> str:
+    return "".join(f"client_ip {value}\n" for value in ipv4 + ipv6)
 
 
 class CloudflareRangeSyncTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = self.root / "cloudflare_ips.caddy"
-        self.v4_a = ipv4(0x01000000)
-        self.v4_b = ipv4(0x02000000)
-        self.ipv4_ranges = [
-            ipv4(0x01000000 + index * 0x100)
-            for index in range(cloudflare_ranges.MIN_IPV4_RANGES + 5)
-        ]
-        self.ipv6_ranges = [
-            ipv6((0x2400CB00 + index) << 96)
-            for index in range(cloudflare_ranges.MIN_IPV6_RANGES + 2)
-        ]
-        self.extra_ipv6_ranges = [
-            ipv6((0x2400CB00 + len(self.ipv6_ranges) + index) << 96)
-            for index in range(4)
-        ]
-        self.v6_a = self.ipv6_ranges[0]
-        self.v6_b = self.extra_ipv6_ranges[0]
+        self.path.write_text(HEADER + rules(IPV4, IPV6), encoding="utf-8")
+
+    def snapshot(self) -> tuple[int, int, bytes]:
+        current = self.path.stat()
+        return current.st_ino, current.st_mtime_ns, self.path.read_bytes()
+
+    def staged_files(self) -> list[Path]:
+        return list(self.root.glob(f".{self.path.name}.*"))
+
+    def assert_rules(self, ipv4: tuple[str, ...], ipv6: tuple[str, ...]) -> None:
+        rendered = self.path.read_text(encoding="utf-8")
+        self.assertEqual(rendered, HEADER + "\n" + rules(ipv4, ipv6))
+
+    def assert_rejected(self, ipv4: str, ipv6: str, message: str) -> None:
+        before = self.snapshot()
+        for write in (False, True):
+            with self.subTest(message=message, write=write):
+                with self.assertRaisesRegex(ValueError, message):
+                    cloudflare_ranges.sync_ranges(self.path, ipv4, ipv6, write=write)
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(list(self.root.iterdir()), [self.path])
 
     def test_unchanged_ranges_leave_the_file_untouched(self) -> None:
-        write_ranges(self.path, self.ipv4_ranges, self.ipv6_ranges)
-        before = self.path.stat()
-
-        result = cloudflare_ranges.sync_ranges(
-            self.path,
-            "\n".join(self.ipv4_ranges) + "\n",
-            "\n".join(self.ipv6_ranges) + "\n",
-        )
-
-        after = self.path.stat()
-        self.assertFalse(result.changed)
-        self.assertEqual(
-            result.range_count, len(self.ipv4_ranges) + len(self.ipv6_ranges)
-        )
-        self.assertEqual(result.added_count, 0)
-        self.assertEqual(result.removed_count, 0)
-        self.assertEqual(before.st_ino, after.st_ino)
+        before = self.snapshot()
+        for ipv4, ipv6 in ((IPV4, IPV6), (IPV4[::-1], IPV6[::-1])):
+            with self.subTest(first=ipv4[0]):
+                result = cloudflare_ranges.sync_ranges(self.path, upstream(ipv4), upstream(ipv6))
+                self.assertFalse(result.changed)
+                self.assertEqual(result.range_count, len(IPV4) + len(IPV6))
+                self.assertEqual((result.added_count, result.removed_count), (0, 0))
+                self.assertEqual(self.snapshot(), before)
 
     def test_changed_ranges_replace_the_file_atomically(self) -> None:
-        write_ranges(self.path, self.ipv4_ranges, self.ipv6_ranges)
         self.path.chmod(0o640)
+        before = self.snapshot()
+        ipv4, ipv6 = upstream(MORE_IPV4), upstream(MORE_IPV6)
+        preview = cloudflare_ranges.sync_ranges(self.path, ipv4, ipv6, write=False)
+        self.assertEqual(self.snapshot(), before)
 
-        result = cloudflare_ranges.sync_ranges(
-            self.path,
-            "\n".join([*self.ipv4_ranges, self.v4_b]) + "\n",
-            "\n".join([*self.ipv6_ranges, self.v6_b]) + "\n",
-        )
-
-        rendered = self.path.read_text(encoding="utf-8")
+        result = cloudflare_ranges.sync_ranges(self.path, ipv4, ipv6)
+        self.assertEqual(result, preview)
         self.assertTrue(result.changed)
-        self.assertEqual(
-            (result.ipv4_count, result.ipv6_count),
-            (len(self.ipv4_ranges) + 1, len(self.ipv6_ranges) + 1),
-        )
+        self.assertEqual(result.range_count, 24)
+        self.assertEqual((result.ipv4_count, result.ipv6_count), (16, 8))
         self.assertEqual((result.added_count, result.removed_count), (2, 0))
-        self.assertEqual(
-            stat.S_IMODE(self.path.stat().st_mode), stat.S_IMODE(0o640)
-        )
-        self.assertTrue(rendered.startswith("# test ranges\n"))
-        for value in (self.v4_a, self.v4_b, self.v6_a, self.v6_b):
-            self.assertIn(f"client_ip {value}\n", rendered)
-        self.assertEqual(list(self.root.glob(".*.tmp")), [])
+        self.assertNotEqual(self.path.stat().st_ino, before[0])
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o640)
+        self.assert_rules(MORE_IPV4, MORE_IPV6)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
 
     def test_atomic_replace_syncs_the_file_and_parent_directory(self) -> None:
-        self.path.write_text("original\n", encoding="utf-8")
+        events = []
+        fsync, replace = os.fsync, os.replace
 
-        with mock.patch.object(cloudflare_ranges.os, "fsync", wraps=cloudflare_ranges.os.fsync) as sync:
+        def sync(descriptor: int) -> None:
+            if os.path.samefile(descriptor, self.root):
+                events.append("directory")
+            else:
+                staged = self.staged_files()
+                self.assertEqual(len(staged), 1)
+                self.assertTrue(os.path.samefile(descriptor, staged[0]))
+                self.assertEqual(staged[0].read_bytes(), b"replacement\n")
+                events.append("file")
+            fsync(descriptor)
+
+        def publish(source: str, target: Path) -> None:
+            self.assertEqual(self.staged_files(), [Path(source)])
+            self.assertEqual(target, self.path)
+            events.append("replace")
+            replace(source, target)
+
+        with mock.patch.object(os, "fsync", sync), mock.patch.object(os, "replace", publish):
             cloudflare_ranges._atomic_write(self.path, "replacement\n")
 
-        self.assertEqual(sync.call_count, 2)
-        self.assertEqual(self.path.read_text(encoding="utf-8"), "replacement\n")
+        self.assertEqual(events, ["file", "replace", "directory"])
+        self.assertEqual(self.path.read_bytes(), b"replacement\n")
+
+    def test_failed_replace_removes_the_staged_file(self) -> None:
+        before = self.snapshot()
+        with (
+            mock.patch.object(os, "replace", side_effect=OSError("replace failed")) as replace,
+            self.assertRaisesRegex(OSError, "replace failed"),
+        ):
+            cloudflare_ranges._atomic_write(self.path, "replacement\n")
+
+        replace.assert_called_once()
+        source, target = replace.call_args.args
+        self.assertEqual(target, self.path)
+        self.assertEqual(Path(source).parent, self.root)
+        self.assertTrue(Path(source).name.startswith(f".{self.path.name}."))
+        self.assertEqual(self.staged_files(), [])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_file_sync_failure_preserves_the_original(self) -> None:
+        before = self.snapshot()
+        with (
+            mock.patch.object(os, "fsync", side_effect=OSError("file sync failed")),
+            self.assertRaisesRegex(OSError, "file sync failed"),
+        ):
+            cloudflare_ranges._atomic_write(self.path, "replacement\n")
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
 
     def test_directory_sync_failure_is_not_silenced(self) -> None:
-        self.path.write_text("original\n", encoding="utf-8")
-
-        with mock.patch.object(
-            cloudflare_ranges.os, "fsync", side_effect=[None, OSError("directory sync failed")]
+        with (
+            mock.patch.object(os, "fsync", side_effect=[None, OSError("directory sync failed")]),
+            self.assertRaisesRegex(OSError, "directory sync failed"),
         ):
-            with self.assertRaisesRegex(OSError, "directory sync failed"):
-                cloudflare_ranges._atomic_write(self.path, "replacement\n")
-
-        self.assertEqual(self.path.read_text(encoding="utf-8"), "replacement\n")
+            cloudflare_ranges._atomic_write(self.path, "replacement\n")
+        self.assertEqual(self.path.read_bytes(), b"replacement\n")
 
     def test_removed_ranges_are_reported(self) -> None:
-        write_ranges(self.path, [*self.ipv4_ranges, self.v4_b], self.ipv6_ranges)
-
-        result = cloudflare_ranges.sync_ranges(
-            self.path,
-            "\n".join(self.ipv4_ranges) + "\n",
-            "\n".join(self.ipv6_ranges) + "\n",
-        )
-
+        self.path.write_text(HEADER + rules(MORE_IPV4, IPV6), encoding="utf-8")
+        result = cloudflare_ranges.sync_ranges(self.path, upstream(IPV4), upstream(IPV6))
         self.assertTrue(result.changed)
-        self.assertEqual(result.added_count, 0)
-        self.assertEqual(result.removed_count, 1)
-        self.assertNotIn(self.v4_b, self.path.read_text(encoding="utf-8"))
+        self.assertEqual((result.added_count, result.removed_count), (0, 1))
+        self.assert_rules(IPV4, IPV6)
 
     def test_invalid_upstream_lists_fail_closed(self) -> None:
-        write_ranges(self.path, self.ipv4_ranges, self.ipv6_ranges)
-        valid_ipv4 = "\n".join(self.ipv4_ranges) + "\n"
-        valid_ipv6 = "\n".join(self.ipv6_ranges) + "\n"
-        cases = (
-            ("malformed", "not-a-network", valid_ipv6, "invalid CIDR"),
-            ("wrong version", self.v6_a, valid_ipv6, "expected IPv4"),
-            (
-                "duplicate",
-                f"{valid_ipv4}{self.v4_a}\n",
-                valid_ipv6,
-                "duplicate range",
-            ),
-            (
-                "overly broad",
-                f"8.0.0.0/8\n{valid_ipv4}",
-                valid_ipv6,
-                "prefix is wider than /12",
-            ),
-            (
-                "not globally routable",
-                f"0.0.0.0/24\n{valid_ipv4}",
-                valid_ipv6,
-                "not globally routable",
-            ),
-            (
-                "overlapping",
-                f"1.0.0.0/16\n{valid_ipv4}",
-                valid_ipv6,
-                "overlaps another range",
-            ),
-            ("empty", "", valid_ipv6, "no ranges returned"),
-        )
-        for label, ipv4_text, ipv6_text, message in cases:
-            with self.subTest(label=label), self.assertRaisesRegex(ValueError, message):
-                cloudflare_ranges.sync_ranges(self.path, ipv4_text, ipv6_text)
+        valid = upstream(IPV4)
+        for ipv4, message in (
+            ("not-a-network", "invalid CIDR"),
+            (IPV6[0], "expected IPv4, got IPv6"),
+            (valid + IPV4[0] + "\n", "duplicate range"),
+            ("8.0.0.0/8\n" + valid, "prefix is wider than /12"),
+            ("0.0.0.0/24\n" + valid, "not globally routable"),
+            ("1.0.0.0/16\n" + valid, "overlaps another range"),
+            ("", "no ranges returned"),
+        ):
+            self.assert_rejected(ipv4, upstream(IPV6), message)
+        self.assert_rejected(valid, IPV4[0], "expected IPv6, got IPv4")
+
+    def test_negative_control_detects_a_disabled_cidr_family_guard(self) -> None:
+        network = "2606:4700::/32"
+        with self.assertRaisesRegex(ValueError, "expected IPv4, got IPv6"):
+            cloudflare_ranges._parse_range_list(network + "\n", 4, "audit")
+        with mock.patch.dict(sys.modules):
+            changes = (("if network.version != version:", "if False:"),)
+            mutated = load_mutated_module(SCRIPT, changes, self.root)
+            parsed = mutated._parse_range_list(network + "\n", 4, "audit")
+        self.assertEqual(parsed, (ipaddress.ip_network(network),))
 
     def test_truncated_but_valid_lists_fail_closed(self) -> None:
-        write_ranges(self.path, self.ipv4_ranges, self.ipv6_ranges)
-        before = self.path.read_bytes()
-        cases = (
-            (
-                "IPv4 below family minimum",
-                self.ipv4_ranges[: cloudflare_ranges.MIN_IPV4_RANGES - 1],
-                self.ipv6_ranges,
-                "IPv4: 9 ranges is below minimum 10",
-            ),
-            (
-                "IPv6 below family minimum",
-                self.ipv4_ranges,
-                self.ipv6_ranges[: cloudflare_ranges.MIN_IPV6_RANGES - 1],
-                "IPv6: 4 ranges is below minimum 5",
-            ),
-            (
-                "combined below total minimum",
-                self.ipv4_ranges[: cloudflare_ranges.MIN_IPV4_RANGES],
-                self.ipv6_ranges[: cloudflare_ranges.MIN_IPV6_RANGES]
-                + self.extra_ipv6_ranges,
-                "19 ranges is below minimum 20",
-            ),
-        )
-        for label, ipv4_ranges, ipv6_ranges, message in cases:
-            with self.subTest(label=label), self.assertRaisesRegex(ValueError, message):
-                cloudflare_ranges.sync_ranges(
-                    self.path,
-                    "\n".join(ipv4_ranges) + "\n",
-                    "\n".join(ipv6_ranges) + "\n",
-                    write=False,
-                )
-        self.assertEqual(self.path.read_bytes(), before)
-
-    def test_unexpected_trailing_content_is_not_deleted(self) -> None:
-        self.path.write_text(
-            "# test ranges\n"
-            + "\n".join(
-                f"client_ip {value}"
-                for value in [*self.ipv4_ranges, *self.ipv6_ranges]
-            )
-            + "\ninvalid\n",
-            encoding="utf-8",
-        )
-        before = self.path.read_bytes()
-
-        with self.assertRaisesRegex(ValueError, "unexpected content"):
-            cloudflare_ranges.sync_ranges(
-                self.path,
-                "\n".join(self.ipv4_ranges) + "\n",
-                "\n".join(self.ipv6_ranges) + "\n",
-            )
-
-        self.assertEqual(self.path.read_bytes(), before)
-
-    def test_cli_writes_action_outputs(self) -> None:
-        write_ranges(self.path, self.ipv4_ranges, self.ipv6_ranges)
-        output = self.root / "github-output"
-        responses = {
-            "https://v4.invalid": "\n".join([*self.ipv4_ranges, self.v4_b]) + "\n",
-            "https://v6.invalid": "\n".join(self.ipv6_ranges) + "\n",
-        }
-
-        with mock.patch.object(
-            cloudflare_ranges, "_fetch_text", side_effect=responses.__getitem__
+        for ipv4, ipv6, message in (
+            (IPV4[:9], IPV6, "IPv4: 9 ranges is below minimum 10"),
+            (IPV4[:9], IPV6_ALL, "IPv4: 9 ranges is below minimum 10"),
+            (IPV4, IPV6[:4], "IPv6: 4 ranges is below minimum 5"),
+            (MORE_IPV4, IPV6[:4], "IPv6: 4 ranges is below minimum 5"),
+            (IPV4[:10], IPV6[:5] + IPV6_ALL[7:], "19 ranges is below minimum 20"),
         ):
-            status = cloudflare_ranges.main(
-                [
-                    "sync",
-                    "--file",
-                    str(self.path),
-                    "--ipv4-url",
-                    "https://v4.invalid",
-                    "--ipv6-url",
-                    "https://v6.invalid",
-                    "--github-output",
-                    str(output),
-                ]
-            )
+            self.assert_rejected(upstream(ipv4), upstream(ipv6), message)
 
-        self.assertEqual(status, 0)
-        self.assertIn("changed=true\n", output.read_text(encoding="utf-8"))
-        self.assertIn(
-            f"range_count={len(self.ipv4_ranges) + len(self.ipv6_ranges) + 1}\n",
-            output.read_text(encoding="utf-8"),
-        )
-
-    def test_failed_fetch_leaves_the_file_untouched(self) -> None:
-        write_ranges(self.path, self.ipv4_ranges, self.ipv6_ranges)
-        before = self.path.read_bytes()
-
-        with mock.patch.object(
-            cloudflare_ranges, "_fetch_text", side_effect=OSError("offline")
-        ):
-            status = cloudflare_ranges.main(["sync", "--file", str(self.path)])
-
-        self.assertEqual(status, 1)
-        self.assertEqual(self.path.read_bytes(), before)
-
-    def test_transient_fetch_failures_are_retried(self) -> None:
-        response = mock.MagicMock()
-        response.__enter__.return_value.read.return_value = self.v4_a.encode()
-        unavailable = HTTPError(
-            "https://v4.invalid", 503, "unavailable", {}, io.BytesIO(b"")
-        )
-
-        with (
-            mock.patch.object(
-                cloudflare_ranges, "urlopen", side_effect=[unavailable, response]
-            ) as mocked_urlopen,
-            mock.patch.object(cloudflare_ranges.time, "sleep") as mocked_sleep,
-        ):
-            result = cloudflare_ranges._fetch_text("https://v4.invalid")
-
-        self.assertEqual(result, self.v4_a)
-        self.assertEqual(mocked_urlopen.call_count, 2)
-        mocked_sleep.assert_called_once_with(2)
-
-    def test_permanent_fetch_failures_are_not_retried(self) -> None:
-        missing = HTTPError(
-            "https://v4.invalid", 404, "missing", {}, io.BytesIO(b"")
-        )
-
-        with (
-            mock.patch.object(
-                cloudflare_ranges, "urlopen", side_effect=missing
-            ) as mocked_urlopen,
-            mock.patch.object(cloudflare_ranges.time, "sleep") as mocked_sleep,
-            self.assertRaises(HTTPError),
-        ):
-            cloudflare_ranges._fetch_text("https://v4.invalid")
-
-        self.assertEqual(mocked_urlopen.call_count, 1)
-        mocked_sleep.assert_not_called()
-
-    def test_fetch_retries_are_bounded(self) -> None:
-        with (
-            mock.patch.object(
-                cloudflare_ranges, "urlopen", side_effect=OSError("offline")
-            ) as mocked_urlopen,
-            mock.patch.object(cloudflare_ranges.time, "sleep") as mocked_sleep,
-            self.assertRaises(OSError),
-        ):
-            cloudflare_ranges._fetch_text("https://v4.invalid")
-
-        self.assertEqual(mocked_urlopen.call_count, cloudflare_ranges.FETCH_ATTEMPTS)
-        self.assertEqual(
-            [call.args[0] for call in mocked_sleep.call_args_list],
-            [2, 4],
-        )
-
-    def test_oversized_fetch_response_is_rejected(self) -> None:
-        response = mock.MagicMock()
-        response.__enter__.return_value.read.return_value = (
-            b"x" * (cloudflare_ranges.MAX_RESPONSE_BYTES + 1)
-        )
-
-        with (
-            mock.patch.object(cloudflare_ranges, "urlopen", return_value=response),
-            self.assertRaisesRegex(ValueError, "response exceeds"),
-        ):
-            cloudflare_ranges._fetch_text("https://v4.invalid")
+    def test_exact_family_and_total_minimums_are_allowed(self) -> None:
+        for ipv4, ipv6 in ((IPV4[:10], IPV6_ALL[:10]), (IPV4[::-1], IPV6[:5])):
+            with self.subTest(ipv4=len(ipv4), ipv6=len(ipv6)):
+                result = cloudflare_ranges.sync_ranges(self.path, upstream(ipv4), upstream(ipv6))
+                self.assertEqual(result.range_count, 20)
+                self.assert_rules(ipv4, ipv6)
 
     def test_excessive_range_count_is_rejected(self) -> None:
-        write_ranges(self.path, self.ipv4_ranges, self.ipv6_ranges)
-        excessive_ipv4 = [
-            ipv4(0x01000000 + index * 0x100)
-            for index in range(cloudflare_ranges.MAX_RANGES_PER_FAMILY + 1)
-        ]
+        maximum = ipv4_ranges(128)
+        result = cloudflare_ranges.sync_ranges(self.path, upstream(maximum), upstream(IPV6))
+        self.assertEqual(result.ipv4_count, 128)
+        self.assert_rules(maximum, IPV6)
+        self.assert_rejected(upstream(ipv4_ranges(129)), upstream(IPV6), "more than 128 ranges")
 
-        with self.assertRaisesRegex(ValueError, "more than 128 ranges"):
-            cloudflare_ranges.sync_ranges(
-                self.path,
-                "\n".join(excessive_ipv4) + "\n",
-                "\n".join(self.ipv6_ranges) + "\n",
-                write=False,
-            )
+    def test_unexpected_trailing_content_is_not_deleted(self) -> None:
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write("invalid\n")
+        self.assert_rejected(upstream(IPV4), upstream(IPV6), "unexpected content after ranges")
+
+    def test_cli_writes_action_outputs(self) -> None:
+        output = self.root / "github-output"
+        responses = {V4_URL: upstream(MORE_IPV4), V6_URL: upstream(IPV6)}
+        args = [
+            "sync",
+            "--file", str(self.path),
+            "--ipv4-url", V4_URL,
+            "--ipv6-url", V6_URL,
+            "--github-output", str(output),
+        ]
+        with mock.patch.object(cloudflare_ranges, "_fetch_text", side_effect=responses.__getitem__):
+            self.assertEqual(cloudflare_ranges.main(args), 0)
+
+        self.assertEqual(
+            output.read_text(encoding="utf-8"),
+            "changed=true\nrange_count=23\nipv4_count=16\nipv6_count=7\n"
+            "added_count=1\nremoved_count=0\n",
+        )
+        self.assert_rules(MORE_IPV4, IPV6)
+
+    def test_failed_fetch_leaves_the_file_untouched(self) -> None:
+        before = self.snapshot()
+        with (
+            mock.patch.object(cloudflare_ranges, "_fetch_text", side_effect=OSError("offline")),
+            redirect_stderr(io.StringIO()) as errors,
+        ):
+            status = cloudflare_ranges.main(["sync", "--file", str(self.path)])
+        self.assertEqual(status, 1)
+        self.assertEqual(errors.getvalue(), "cloudflare ranges: offline\n")
+        self.assertEqual(self.snapshot(), before)
 
     def test_default_target_is_repo_relative_not_process_relative(self) -> None:
-        args = cloudflare_ranges._parser().parse_args(["sync"])
-
-        self.assertTrue(args.file.is_absolute())
+        with chdir(self.root):
+            args = cloudflare_ranges._parser().parse_args(["sync"])
         self.assertEqual(args.file, REPO_ROOT / "config" / "cloudflare_ips.caddy")
+
+
+class CloudflareFetchTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.urlopen = self.enterContext(mock.patch.object(cloudflare_ranges, "urlopen"))
+        self.sleep = self.enterContext(mock.patch.object(cloudflare_ranges.time, "sleep"))
+
+    def test_transient_fetch_failures_are_retried(self) -> None:
+        unavailable = HTTPError(V4_URL, 503, "unavailable", {}, io.BytesIO())
+        self.urlopen.side_effect = [unavailable, io.BytesIO(IPV4[0].encode())]
+        self.assertEqual(cloudflare_ranges._fetch_text(V4_URL), IPV4[0])
+        self.assertTrue(unavailable.closed)
+        self.assertEqual(self.urlopen.call_args_list, [mock.call(mock.ANY, timeout=30)] * 2)
+        for call in self.urlopen.call_args_list:
+            self.assertEqual(call.args[0].full_url, V4_URL)
+        self.sleep.assert_called_once_with(2)
+
+    def test_permanent_fetch_failures_are_not_retried(self) -> None:
+        missing = HTTPError(V4_URL, 404, "missing", {}, io.BytesIO())
+        self.urlopen.side_effect = missing
+        with self.assertRaises(HTTPError) as error:
+            cloudflare_ranges._fetch_text(V4_URL)
+        self.assertIs(error.exception, missing)
+        self.assertTrue(missing.closed)
+        self.urlopen.assert_called_once()
+        self.sleep.assert_not_called()
+
+    def test_fetch_retries_are_bounded(self) -> None:
+        self.urlopen.side_effect = OSError("offline")
+        with self.assertRaisesRegex(OSError, "offline"):
+            cloudflare_ranges._fetch_text(V4_URL)
+        self.assertEqual(self.urlopen.call_count, 3)
+        self.assertEqual(self.sleep.call_args_list, [mock.call(2), mock.call(4)])
+
+    def test_fetch_response_size_limit(self) -> None:
+        limit = 64 * 1024
+        read = self.urlopen.return_value.__enter__.return_value.read
+        read.side_effect = [b"x" * limit, b"x" * (limit + 1)]
+        self.assertEqual(cloudflare_ranges._fetch_text(V4_URL), "x" * limit)
+        with self.assertRaisesRegex(ValueError, f"response exceeds {limit} bytes"):
+            cloudflare_ranges._fetch_text(V4_URL)
+        self.assertEqual(read.call_args_list, [mock.call(limit + 1)] * 2)
+        self.sleep.assert_not_called()
 
 
 if __name__ == "__main__":

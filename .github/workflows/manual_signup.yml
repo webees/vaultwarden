@@ -12,8 +12,7 @@ on:
           - disabled
           - enabled
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: manual-signup
@@ -35,7 +34,10 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$FLY_APP"
-          # config.json overrides Fly secrets; fail instead of reporting a false success.
+          # Fail closed when the app config is unreadable or overrides the Fly secret.
           timeout 120 flyctl ssh console --quiet --app "$FLY_APP" \
-            --command "/bin/sh -c '! grep -Eq \"signups_allowed\" /data/config.json 2>/dev/null'"
-          timeout 120 flyctl secrets set --app "$FLY_APP" "SIGNUPS_ALLOWED=$SIGNUPS_ALLOWED"
+            --command "/bin/bash -ec '. /entrypoint/config.sh; check_signup_override'" >/dev/null 2>&1 || {
+            echo '::error::Cannot confirm environment control of registration'
+            exit 1
+          }
+          timeout 120 flyctl secrets set --app "$FLY_APP" "SIGNUPS_ALLOWED=$SIGNUPS_ALLOWED" >/dev/null 2>&1

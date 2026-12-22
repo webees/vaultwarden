@@ -1,9 +1,24 @@
 #!/bin/bash
 # Container runtime pending-restore handling.
 
+# A valid empty SQLite file still cannot restore a vault.
+check_database() {
+    local result limit="${RESTIC_QUICK_TIMEOUT:-60}"
+    [ -s "$1" ] && [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    [[ "$limit" =~ ^[1-9][0-9]{0,3}$ && "$limit" -le 3600 ]] || return 1
+    # The SQLite CLI's -readonly mode skips CHECK constraints in the pinned image.
+    result="$(timeout -k 5 "$limit" sqlite3 -bail "file:$1?mode=rw" "
+        PRAGMA query_only=ON;
+        PRAGMA integrity_check(1);
+        SELECT 'missing Vaultwarden tables' WHERE
+          (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('users','__diesel_schema_migrations')) <> 2;
+    ")" || return 1
+    [ "$result" = ok ] || { printf '%s\n' "$result" >&2; return 1; }
+}
+
 # A pending restore never removes the live database or crash-loops startup.
 apply_pending_restore() {
-    local new=/data/db.sqlite3.new backup=/data/backup.bak sidecar integrity
+    local new=/data/db.sqlite3.new backup=/data/backup.bak sidecar
     if [ -L "$backup" ]; then
         echo "refusing symlinked /data/backup.bak; leaving the database alone" >&2
         return 0
@@ -12,8 +27,7 @@ apply_pending_restore() {
         echo "restore-pending is set but /data/backup.bak is missing; leaving the database alone" >&2
         return 0
     fi
-    if ! integrity="$(sqlite3 "$backup" 'PRAGMA integrity_check' 2>/dev/null)" \
-        || [ "$integrity" != ok ]; then
+    if ! check_database "$backup" 2>/dev/null; then
         echo "restore-pending is set but /data/backup.bak is not a readable database; leaving the database alone" >&2
         return 0
     fi

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify that a workflow is enabled and its latest scheduled run is healthy."""
+"""Check natural workflow runs and authorize at most one recovery per stale interval."""
 
 from __future__ import annotations
 
@@ -14,176 +14,177 @@ from typing import Any, Callable, Sequence
 
 API_TIMEOUT_SECONDS = 20
 HEALTHY, UNHEALTHY, STALE, TARGET_FAILED = 0, 1, 3, 4
-WORKFLOW_PATTERN = re.compile(r"[A-Za-z0-9_.-]+\.ya?ml")
-REPOSITORY_PATTERN = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-TIMESTAMP_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
-ACTIVE_STATUSES = {"queued", "in_progress", "pending", "requested", "waiting"}
+ACTIVE_STATUSES = ("queued", "in_progress", "pending", "requested", "waiting")
+DEPENDENCY_JOBS = {"check", "production_audit", "fly_operation"}
+BUILD_OUTCOMES = {
+    ("success", "success", "success"): "success",
+    ("success", "success", "skipped"): "success",
+    ("success", "skipped", "skipped"): "success",
+    ("failure", "skipped", "skipped"): "failure",
+    ("success", "failure", "skipped"): "failure",
+    ("success", "success", "failure"): "failure",
+}
+
 
 class HealthError(ValueError):
-    """A response or invocation cannot establish a healthy state."""
+    """Health could not be established."""
 
-def positive_int(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
-def gh_api(endpoint: str) -> Any:
+def gh_api(path: str) -> Any:
     try:
-        result = subprocess.run(
-            ["gh", "api", endpoint], capture_output=True, text=True,
-            timeout=API_TIMEOUT_SECONDS,
-        )
+        result = subprocess.run(["gh", "api", path], capture_output=True, timeout=API_TIMEOUT_SECONDS)
+        if result.returncode:
+            raise HealthError("GitHub API request failed")
+        return json.loads(result.stdout)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise HealthError("GitHub API request could not complete") from error
-    if result.returncode != 0:
-        raise HealthError("GitHub API request failed")
-    try:
-        payload = json.loads(result.stdout)
-    except json.JSONDecodeError as error:
+    except (json.JSONDecodeError, UnicodeError) as error:
         raise HealthError("GitHub API returned invalid JSON") from error
-    if not isinstance(payload, (dict, list)):
-        raise HealthError("GitHub API returned an invalid response")
-    return payload
+
+
+def records(payload: object, key: str) -> list[dict]:
+    items = payload.get(key) if isinstance(payload, dict) else None
+    if not isinstance(items, list) or not all(isinstance(row, dict) for row in items):
+        raise HealthError(f"invalid {key} response")
+    count = payload.get("total_count", len(items))
+    if type(count) is not int or len(items) != (count if key == "jobs" else min(count, 100)):
+        raise HealthError(f"inconsistent {key} count")
+    return items
+
+
+def nonempty(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
 
 def timestamp(value: object) -> datetime:
-    if not isinstance(value, str) or not TIMESTAMP_PATTERN.fullmatch(value):
-        raise HealthError("scheduled run has an invalid creation time")
     try:
-        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(
-            tzinfo=timezone.utc
-        )
-    except ValueError as error:
-        raise HealthError("scheduled run has an invalid creation time") from error
+        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except (TypeError, ValueError) as error:
+        raise HealthError("invalid run creation time") from error
+    if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") != value:
+        raise HealthError("invalid run creation time")
+    return parsed.replace(tzinfo=timezone.utc)
 
-def matching_runs(
-    payload: object, display_title: str | None
-) -> list[tuple[datetime, int, dict[str, Any]]]:
-    if not isinstance(payload, dict) or not isinstance(
-        payload.get("workflow_runs"), list
-    ):
-        raise HealthError("scheduled run response has no workflow_runs list")
-    matches: list[tuple[datetime, int, dict[str, Any]]] = []
-    for item in payload["workflow_runs"]:
-        if not isinstance(item, dict):
-            raise HealthError("scheduled run response contains a non-object run")
-        if item.get("event") != "schedule":
+
+def matching_runs(payload: object, display_title: str | None, event: str = "schedule"):
+    matches = {}
+    for run in records(payload, "workflow_runs"):
+        if not nonempty(run.get("event")):
+            raise HealthError("missing workflow event")
+        if run["event"] != event:
             continue
-        if display_title is not None and item.get("display_title") != display_title:
+        if run.get("head_branch") != "main":
+            if event == "workflow_dispatch" and nonempty(run.get("head_branch")):
+                continue
+            raise HealthError("expected a workflow run on main")
+        if event == "schedule" and not nonempty(run.get("display_title")):
+            raise HealthError("missing schedule title")
+        if display_title is not None and run["display_title"] != display_title:
             continue
-        run_id = item.get("id")
-        if not positive_int(run_id):
-            raise HealthError("scheduled run has an invalid identifier")
-        matches.append((timestamp(item.get("created_at")), run_id, item))
-    return sorted(matches, key=lambda item: (item[0], item[1]), reverse=True)
+        run_id = run.get("id")
+        if type(run_id) is not int or run_id <= 0 or run_id in matches:
+            raise HealthError("invalid or duplicate workflow run id")
+        status, outcome = run.get("status"), run.get("conclusion", "")
+        if status == "completed" and not nonempty(outcome):
+            raise HealthError("invalid run conclusion")
+        if status != "completed" and (status not in ACTIVE_STATUSES or outcome is not None):
+            raise HealthError("invalid active run")
+        matches[run_id] = (timestamp(run.get("created_at")), run_id, outcome)
+    return sorted(matches.values(), reverse=True)
 
-def job_succeeded(payload: object, job_name: str) -> bool:
-    if not isinstance(payload, dict) or not isinstance(payload.get("jobs"), list):
-        raise HealthError("workflow job response has no jobs list")
-    if not all(isinstance(item, dict) for item in payload["jobs"]):
-        raise HealthError("workflow job response contains a non-object job")
-    matches = [item for item in payload["jobs"] if item.get("name") == job_name]
-    return bool(matches) and all(
-        job.get("status") == "completed" and job.get("conclusion") == "success"
-        for job in matches
-    )
 
-def validate_invocation(
-    repository: str, workflow: str, job: str, max_age_seconds: int,
-    display_title: str | None,
-) -> None:
-    if not isinstance(repository, str) or not REPOSITORY_PATTERN.fullmatch(repository):
-        raise HealthError("repository must use the owner/name form")
-    if not isinstance(workflow, str) or not WORKFLOW_PATTERN.fullmatch(workflow):
-        raise HealthError("workflow must be a YAML file name")
-    if not isinstance(job, str) or not job.strip():
-        raise HealthError("job name must not be empty")
-    if not positive_int(max_age_seconds):
-        raise HealthError("max age must be positive")
-    if display_title is not None and not (isinstance(display_title, str) and display_title.strip()):
-        raise HealthError("display title must be a non-empty string or null")
+def verified_jobs(payload, workflow: str, job: str, conclusion: str) -> bool:
+    results = {}
+    for item in records(payload, "jobs"):
+        name, outcome = item.get("name"), item.get("conclusion")
+        if not nonempty(name) or name in results or item.get("status") != "completed":
+            return False
+        if outcome not in ("success", "failure", "skipped"):
+            return False
+        results[name] = outcome
+    if results.get(job) not in ("success", "failure"):
+        return False
+    if workflow == "build_and_deploy.yml":
+        states = tuple(results.get(key) for key in ("rebuild_check", "build", "deploy"))
+        return len(results) == 3 and BUILD_OUTCOMES.get(states) == conclusion
+    required = DEPENDENCY_JOBS if workflow == "dependency_updates.yml" else ()
+    if any(results.get(key) not in ("success", "failure") for key in required):
+        return False
+    failed = {name for name, result in results.items() if result == "failure"}
+    if conclusion == "success":
+        return not failed
+    if required:
+        return bool(failed) and failed <= required and results.get("notify_failure") == "success"
+    return failed == {job}
+
 
 def check_workflow(
-    repository: str,
-    workflow: str,
-    job: str,
-    max_age_seconds: int,
-    *,
-    display_title: str | None = None,
-    now: datetime | None = None,
-    api: Callable[[str], Any] = gh_api,
+    repository: str, workflow: str, job: str, max_age_seconds: int, *,
+    display_title: str | None = None, now: datetime | None = None, api: Callable = gh_api,
 ) -> tuple[int, str]:
-    """Check natural schedule freshness and the latest completed job success."""
-    validate_invocation(repository, workflow, job, max_age_seconds, display_title)
-    current = now or datetime.now(timezone.utc)
-    if not isinstance(current, datetime) or current.tzinfo is None or current.utcoffset() is None: raise HealthError("current time must include a timezone")
+    if not nonempty(repository) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        raise HealthError("invalid repository")
+    if not nonempty(workflow) or not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", workflow):
+        raise HealthError("invalid workflow")
+    if type(max_age_seconds) is not int or max_age_seconds <= 0:
+        raise HealthError("invalid max age")
+    if not nonempty(job) or (display_title is not None and not nonempty(display_title)):
+        raise HealthError("invalid job or display title")
+    current = datetime.now(timezone.utc) if now is None else now
+    if not isinstance(current, datetime) or current.utcoffset() is None:
+        raise HealthError("current time must include a timezone")
 
-    state = api(f"repos/{repository}/actions/workflows/{workflow}")
+    actions = f"repos/{repository}/actions"
+    target = f"{actions}/workflows/{workflow}"
+    state = api(target)
     if not isinstance(state, dict) or not isinstance(state.get("state"), str):
-        raise HealthError("workflow state response is malformed")
+        raise HealthError("invalid workflow state")
     if state["state"] != "active":
         return UNHEALTHY, f"{workflow} is not active"
 
-    runs = api(f"repos/{repository}/actions/workflows/{workflow}/runs?event=schedule&per_page=100")
-    matches = matching_runs(runs, display_title)
-    if not matches:
-        return STALE, f"{workflow} has no matching scheduled run"
+    schedules = matching_runs(api(f"{target}/runs?event=schedule&branch=main&per_page=100"), display_title)
+    if schedules:
+        if schedules[0][0] > current:
+            raise HealthError("scheduled run is in the future")
+        completed = next((row for row in schedules if row[2] is not None), None)
+        if not completed:
+            return UNHEALTHY, f"{workflow} has no completed schedule"
+        created, run_id, conclusion = completed
+        if conclusion not in ("success", "failure"):
+            return UNHEALTHY, f"{workflow} has no conclusive scheduled result"
+        stale = (current - created).total_seconds() > max_age_seconds
+        if stale and any(row[2] is None for row in schedules):
+            return UNHEALTHY, f"{workflow} is active without a recent completion"
+        jobs = api(f"{actions}/runs/{run_id}/jobs?per_page=100")
+        if not verified_jobs(jobs, workflow, job, conclusion):
+            return UNHEALTHY, f"{workflow} has no verified {job} outcome"
+        if not stale:
+            if conclusion == "failure":
+                return TARGET_FAILED, f"{workflow} scheduled run failed"
+            return HEALTHY, f"{workflow} has a fresh successful {job} run"
 
-    schedule_time, _, latest = matches[0]
-    schedule_age = (current - schedule_time).total_seconds()
-    if schedule_age < 0:
-        raise HealthError("latest scheduled run has a future creation time")
-    latest_status = latest.get("status")
-    if latest_status not in ACTIVE_STATUSES and latest_status != "completed":
-        raise HealthError("latest scheduled run has an invalid status")
+    dispatches = api(f"{target}/runs?event=workflow_dispatch&branch=main&per_page=100")
+    for created, _, _ in matching_runs(dispatches, None, "workflow_dispatch"):
+        if not schedules or created >= schedules[0][0]:
+            return UNHEALTHY, f"{workflow} is stale and recovery was already dispatched on main"
+    return STALE, f"{workflow} has no recent scheduled run"
 
-    for completed_at, run_id, latest_completed in matches:
-        if latest_completed.get("status") == "completed":
-            break
-    else:
-        return UNHEALTHY, f"{workflow} has no completed scheduled run"
-    completed_age = (current - completed_at).total_seconds()
-    conclusion = latest_completed.get("conclusion")
-    if not isinstance(conclusion, str) or not conclusion:
-        raise HealthError("latest scheduled run has an invalid conclusion")
-    if latest_status in ACTIVE_STATUSES and completed_age > max_age_seconds:
-        return UNHEALTHY, f"{workflow} has no recent completed scheduled run"
-    if schedule_age > max_age_seconds:
-        return STALE, f"{workflow} latest scheduled run is stale"
-    if conclusion != "success":
-        return TARGET_FAILED, f"{workflow} latest completed scheduled run did not succeed"
-    jobs = api(f"repos/{repository}/actions/runs/{run_id}/jobs?per_page=100")
-    if not job_succeeded(jobs, job):
-        return TARGET_FAILED, f"{workflow} did not complete its {job} job"
-    return HEALTHY, f"{workflow} has a fresh successful {job} run"
-
-def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser()
-    result.add_argument("--workflow", required=True)
-    result.add_argument("--job", required=True)
-    result.add_argument("--max-age", required=True, type=int)
-    result.add_argument("--display-title")
-    result.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY"))
-    return result
 
 def main(arguments: Sequence[str] | None = None) -> int:
-    args = parser().parse_args(arguments)
-    if not args.repository:
-        print("automation health: GITHUB_REPOSITORY is required", file=sys.stderr)
-        return UNHEALTHY
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--workflow", required=True)
+    parser.add_argument("--job", required=True)
+    parser.add_argument("--max-age", required=True, type=int, dest="max_age_seconds")
+    parser.add_argument("--display-title")
+    parser.add_argument("--repository", default=os.environ.get("GITHUB_REPOSITORY"))
     try:
-        status, message = check_workflow(
-            args.repository,
-            args.workflow,
-            args.job,
-            args.max_age,
-            display_title=args.display_title,
-        )
+        status, message = check_workflow(**vars(parser.parse_args(arguments)))
     except HealthError as error:
         print(f"automation health: {error}", file=sys.stderr)
         return UNHEALTHY
-    if status in (STALE, TARGET_FAILED):
-        print(message, file=sys.stderr)
-    else:
-        print(message)
+    print(message, file=sys.stderr if status else sys.stdout)
     return status
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
