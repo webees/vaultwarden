@@ -22,7 +22,7 @@ QUICK_TIMEOUT="${RESTIC_QUICK_TIMEOUT:-60}"
 LONG_TIMEOUT="${RESTIC_LONG_TIMEOUT:-1800}"
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
-is_regular_file() { [ ! -L "$1" ] && [ -f "$1" ]; }
+is_regular_file() { [[ ! -L "$1" && -f "$1" && -s "$1" ]]; }
 
 load_status() {
     local body line key seen=/ success='' LC_ALL=C
@@ -234,7 +234,8 @@ restic_value() {
 require_restore_space() {
     local needed free
     needed="$(restic_value stats "$1" "CASE WHEN json_type(body,'$.total_size')='integer' THEN body ->> 'total_size' END")" \
-        && [[ "$needed" =~ ^[1-9][0-9]{0,15}$ ]] || die "Unable to size snapshot"
+        || needed=
+    [[ "$needed" =~ ^[1-9][0-9]{0,15}$ ]] || die "Unable to size snapshot"
     local paths=(/tmp)
     [ "$COMMAND" != restore ] || paths+=(/data)
     free="$(df -Pk "${paths[@]}" | awk 'NR==2 || (NR>2 && $4<min) {min=$4} END {print min}')" || free=
@@ -248,7 +249,8 @@ resolve_snapshot() {
     [[ "$requested" = latest || "$requested" =~ ^[0-9a-f]{8,64}$ ]] || die "Invalid snapshot reference"
     repository_access false
     id="$(restic_value snapshots "$requested" "CASE WHEN json_array_length(body)=1 THEN body -> 0 ->> 'id' END")" \
-        && [[ "$id" =~ ^[0-9a-f]{64}$ ]] && [[ "$requested" = latest || "$id" = "$requested"* ]] \
+        || id=
+    [[ "$id" =~ ^[0-9a-f]{64}$ && ( "$requested" = latest || "$id" = "$requested"* ) ]] \
         || die "Unable to resolve snapshot $requested"
     SNAPSHOT="$id"
 }
@@ -345,9 +347,9 @@ backup() {
     CURRENT_STEP="Cannot record backup start state"
     write_status running "Backup started" || die "$CURRENT_STEP"
     CURRENT_STEP="Backup inputs"
-    [ ! -e "$DATA/restore-pending" ] && [ ! -L "$DATA/restore-pending" ] && [ ! -L "$DATA/backup.bak" ] || die "Refusing to overwrite a pending or linked backup"
-    is_regular_file "$DATA/db.sqlite3" && [ -s "$DATA/db.sqlite3" ] || die "Missing SQLite database"
-    is_regular_file "$DATA/rsa_key.pem" && [ -s "$DATA/rsa_key.pem" ] || die "Missing RSA key"
+    [[ ! -e "$DATA/restore-pending" && ! -L "$DATA/restore-pending" && ! -L "$DATA/backup.bak" ]] || die "Refusing to overwrite a pending or linked backup"
+    is_regular_file "$DATA/db.sqlite3" || die "Missing SQLite database"
+    is_regular_file "$DATA/rsa_key.pem" || die "Missing RSA key"
     run "SQLite backup" "$QUICK_TIMEOUT" sqlite3 -readonly "$DATA/db.sqlite3" ".backup $DATA/backup.bak"
     sqlite_integrity_check "SQLite check" "$DATA/backup.bak"
     repository_access true
@@ -368,9 +370,9 @@ RESTORE_TMP_DIR=""
 restore() {
     local target path
     if [ "$COMMAND" = restore ]; then
-        [ -n "$1" ] && [ "${RESTORE_CONFIRM:-}" = yes ] || die "In-place restore needs a snapshot and RESTORE_CONFIRM=yes"
+        [[ -n "$1" && "${RESTORE_CONFIRM:-}" = yes ]] || die "In-place restore needs a snapshot and RESTORE_CONFIRM=yes"
         lock_database
-        [ ! -e "$DATA/restore-pending" ] && [ ! -L "$DATA/restore-pending" ] || die "Restore already pending"
+        [[ ! -e "$DATA/restore-pending" && ! -L "$DATA/restore-pending" ]] || die "Restore already pending"
         trap 'finish_maintenance "Restore"' EXIT
     else
         trap 'finish_maintenance "Restore drill"' EXIT
@@ -381,10 +383,10 @@ restore() {
     RESTORE_TMP_DIR="$(mktemp -d /tmp/restic-restore.XXXXXX)" || die "Unable to create restore scratch directory"
     target="$RESTORE_TMP_DIR"
     run "Restore snapshot" "$LONG_TIMEOUT" restic restore --target "$target" -- "$SNAPSHOT"
-    [ -d "$target/data" ] && [ ! -L "$target/data" ] && is_regular_file "$target/data/rsa_key.pem" \
-        && [ -s "$target/data/rsa_key.pem" ] || die "Snapshot is missing expected files"
+    [[ -d "$target/data" && ! -L "$target/data" ]] || die "Snapshot is missing expected files"
+    is_regular_file "$target/data/rsa_key.pem" || die "Snapshot is missing expected files"
     for path in "${RESERVED[@]}"; do
-        [ ! -e "$target$path" ] && [ ! -L "$target$path" ] || die "Snapshot contains reserved runtime files"
+        [[ ! -e "$target$path" && ! -L "$target$path" ]] || die "Snapshot contains reserved runtime files"
     done
     sqlite_integrity_check "Restore SQLite check" "$target/data/backup.bak"
     if [ "$COMMAND" = restore-test ]; then
@@ -467,8 +469,8 @@ check_freshness() {
 
 check_disk() {
     local limit="${BACKUP_MAX_USAGE_PERCENT:-85}" used
-    used="$(df -P "$DATA" | awk 'NR == 2 {sub(/%$/, "", $5); print $5}')" && [[ "$used" =~ ^[0-9]{1,3}$ ]] \
-        || guard_failure "Cannot read the usage of $DATA"
+    used="$(df -P "$DATA" | awk 'NR == 2 {sub(/%$/, "", $5); print $5}')" || used=
+    [[ "$used" =~ ^[0-9]{1,3}$ ]] || guard_failure "Cannot read the usage of $DATA"
     log "$DATA is ${used}% full (limit ${limit}%)"
     [ "$used" -lt "$limit" ] || guard_failure "Data volume is ${used}% full"
 }
@@ -482,7 +484,7 @@ require_bounded_int BACKUP_MAX_USAGE_PERCENT "${BACKUP_MAX_USAGE_PERCENT:-85}" 1
 audit_addresses || exit $?
 [ "$MAX_LOG_BYTES" -le "$MAX_LOG_DIR_BYTES" ] || { echo "Error: RESTIC_LOG_MAX_BYTES must not exceed RESTIC_LOG_DIR_MAX_BYTES, got '${MAX_LOG_BYTES}' greater than '${MAX_LOG_DIR_BYTES}'" >&2; exit 2; }
 if [ -n "$TELEGRAM_BOT_TOKEN" ] || [ -n "$TELEGRAM_CHAT_ID" ]; then
-    [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ] \
+    [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]] \
         || { echo "Error: TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set together" >&2; exit 2; }
     [[ "$TELEGRAM_BOT_TOKEN" =~ ^[0-9]+:[A-Za-z0-9_-]+$ ]] || { echo "Error: TELEGRAM_BOT_TOKEN has an invalid format" >&2; exit 2; }
     [[ "$TELEGRAM_CHAT_ID" =~ ^(@[A-Za-z0-9_]+|-?[0-9]+)$ ]] || { echo "Error: TELEGRAM_CHAT_ID has an invalid format" >&2; exit 2; }
