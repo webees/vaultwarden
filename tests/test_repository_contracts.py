@@ -392,7 +392,7 @@ class RepositoryHygieneTest(unittest.TestCase):
         dependency = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
         cleanup = (ROOT / ".github/workflows/ghcr_cleanup.yml").read_text(encoding="utf-8")
         checker = (ROOT / "scripts/ci/automation_health.py").read_text(encoding="utf-8")
-        for expected in ("event=schedule", "HEALTHY, UNHEALTHY, STALE = 0, 1, 3"):
+        for expected in ("event=schedule", "HEALTHY, UNHEALTHY, STALE, TARGET_FAILED = 0, 1, 3, 4"):
             self.assertIn(expected, checker)
         preflight = build[build.index("  rebuild_check:"):build.index("\n  build:")]
         build_check = workflow_step_script(preflight, "Verify the nightly cleanup schedule")
@@ -400,15 +400,16 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertIn("--workflow ghcr_cleanup.yml", build_check)
         self.assertIn("--max-age 172800", build_check)
         self.assertIn('case "$result" in', build_check)
-        for expected in ("0) stale=false", "stale=true", "steps.cleanup.outputs.stale == 'true'"):
+        for expected in ("0) stale=false", "stale=true", "steps.cleanup.outputs.stale == 'true'", "nightly cleanup latest run failed; production audit reports it"):
             self.assertIn(expected, preflight)
         self.assertNotIn("needed=true", build_check)
         audit = workflow_step_script(dependency, "Verify scheduled automation health")
-        for expected in ("--workflow build_and_deploy.yml", "--job rebuild_check", "--max-age 691200", '"Dependency watchdog"', '"Nightly cleanup"', "--max-age 172800"):
+        for expected in ('--workflow ghcr_cleanup.yml', "--job dependency_watchdog", '"Dependency watchdog"', '"Nightly cleanup"', "--max-age 172800"):
             self.assertIn(expected, audit)
         self.assertNotIn("--workflow dependency_updates.yml", audit)
+        self.assertNotIn("--workflow build_and_deploy.yml", audit)
         watchdog = workflow_step_script(cleanup, "Restart stale automations")
-        for expected in ("check_and_restart build_and_deploy.yml rebuild_check 691200", "check_and_restart dependency_updates.yml check 64800", "gh workflow run", 'case "$result" in'):
+        for expected in ("check_and_restart build_and_deploy.yml rebuild_check 691200", "check_and_restart dependency_updates.yml check 64800", "gh workflow run", 'case "$result" in', "its own workflow reports the root cause"):
             self.assertIn(expected, watchdog)
         for script in (build_check, audit, watchdog):
             for obsolete in ("MAX_AGE_SECONDS", "runs?event=schedule", 'select(.conclusion == "success")'):
@@ -449,6 +450,36 @@ class RepositoryHygieneTest(unittest.TestCase):
         ):
             self.assertIn(expected, maintenance)
         self.assertTrue(not dependency_watchdog_errors(maintenance) and all(dependency_watchdog_errors(maintenance.replace(value, "", 1)) for value in ("&& 'Nightly cleanup'", "    - cron: '55 */2 * * *'", "    if: github.event_name != 'schedule' || github.event.schedule == '17 3 * * *'", "scripts/ci/automation_health.py", "build_and_deploy.yml rebuild_check 691200", "dependency_updates.yml check 64800")))
+
+    def test_dependency_merge_waits_fail_fast_only_on_required_check(self) -> None:
+        workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
+        script = workflow_step_script(workflow, "Build and deploy after the merge")
+        def run_case(payload: str) -> tuple[subprocess.CompletedProcess[str], bool]:
+            with tempfile.TemporaryDirectory() as name:
+                root = Path(name); binary = root / "bin"; binary.mkdir(); slept = root / "slept"
+                (root / "payload").write_text(payload, encoding="utf-8")
+                write_executable(binary / "gh", '#!/bin/sh\ncase "$*" in *state,statusCheckRollup*) cat "$PAYLOAD";; *) exit 2;; esac')
+                write_executable(binary / "timeout", '#!/bin/sh\nshift\nexec "$@"\n')
+                write_executable(binary / "sleep", f'#!/bin/sh\ntouch "{slept}"\n')
+                env = os.environ | {"PATH": f"{binary}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "owner/repository", "NUMBER": "1", "PAYLOAD": str(root / "payload")}
+                return subprocess.run(["/bin/bash", "-c", script], env=env, capture_output=True, text=True, check=False), slept.exists()
+        failed, slept = run_case('{"state":"OPEN","statusCheckRollup":[{"name":"validate","status":"COMPLETED","conclusion":"FAILURE"}]}')
+        self.assertNotEqual(0, failed.returncode); self.assertIn("required validation failed", failed.stderr); self.assertFalse(slept)
+        pending, slept = run_case('{"state":"OPEN","statusCheckRollup":[{"name":"validate","status":"IN_PROGRESS","conclusion":null},{"name":"CodeQL","status":"COMPLETED","conclusion":"FAILURE"}]}')
+        self.assertIn("dependency pull request did not merge", pending.stderr); self.assertNotIn("required validation failed", pending.stderr); self.assertTrue(slept)
+
+    def test_target_failure_warnings_do_not_fail_monitors(self) -> None:
+        read = lambda path: (ROOT / path).read_text(encoding="utf-8")
+        build = workflow_step_script(read(".github/workflows/build_and_deploy.yml"), "Verify the nightly cleanup schedule")
+        watchdog = workflow_step_script(read(".github/workflows/ghcr_cleanup.yml"), "Restart stale automations")
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name); binary = root / "bin"; binary.mkdir(); output = root / "output"; output.write_text("", encoding="utf-8")
+            write_executable(binary / "python3", "#!/bin/sh\nexit 4\n"); write_executable(binary / "timeout", '#!/bin/sh\nshift\nexec "$@"\n')
+            env = os.environ | {"PATH": f"{binary}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output)}
+            preflight = subprocess.run(["/bin/bash", "-c", build], env=env, capture_output=True, text=True, check=False)
+            result = subprocess.run(["/bin/bash", "-c", watchdog], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(0, preflight.returncode); self.assertIn("production audit reports it", preflight.stdout); self.assertEqual("stale=false", output.read_text(encoding="utf-8").strip())
+            self.assertEqual(0, result.returncode); self.assertIn("its own workflow reports the root cause", result.stdout)
 
     def test_scheduled_automation_skips_idle_rebuilds_and_closes_stale_bots(self) -> None:
         build = (ROOT / ".github/workflows/build_and_deploy.yml").read_text(encoding="utf-8")

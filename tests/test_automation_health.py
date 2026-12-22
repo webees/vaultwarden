@@ -11,50 +11,28 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location(
-    "automation_health", ROOT / "scripts/ci/automation_health.py"
-)
+SPEC = importlib.util.spec_from_file_location("automation_health", ROOT / "scripts/ci/automation_health.py")
 assert SPEC and SPEC.loader
-HEALTH = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(HEALTH)
-
+HEALTH = importlib.util.module_from_spec(SPEC); SPEC.loader.exec_module(HEALTH)
 NOW = datetime(2026, 10, 29, 12, 0, tzinfo=timezone.utc)
 
-
-def run(*, run_id: int = 1, status: str = "completed",
-        conclusion: str | None = "success",
+def run(*, run_id: int = 1, status: str = "completed", conclusion: str | None = "success",
         created_at: str = "2026-10-29T11:00:00Z", event: str = "schedule",
         title: str = "Dependency watchdog") -> dict[str, object]:
-    return {
-        "id": run_id, "status": status, "conclusion": conclusion,
-        "created_at": created_at, "event": event, "display_title": title,
-    }
+    return {"id": run_id, "status": status, "conclusion": conclusion,
+            "created_at": created_at, "event": event, "display_title": title}
 
 def jobs(*, name: str = "check", status: str = "completed",
          conclusion: str = "success") -> dict[str, object]:
     return {"jobs": [{"name": name, "status": status, "conclusion": conclusion}]}
 
 class AutomationHealthTest(unittest.TestCase):
-    def check(
-        self,
-        runs: list[object],
-        *,
-        state: str = "active",
-        max_age: int = 7200,
-        title: str | None = None,
-        job_payload: object | None = None,
-    ) -> tuple[int, str]:
+    def check(self, runs: list[object], *, state: str = "active", max_age: int = 7200,
+              title: str | None = None, job_payload: object | None = None) -> tuple[int, str]:
         job = jobs() if job_payload is None else job_payload
         payloads = [{"state": state}, {"workflow_runs": runs}, job]
-        return HEALTH.check_workflow(
-            "owner/repository",
-            "workflow.yml",
-            "check",
-            max_age,
-            display_title=title,
-            now=NOW,
-            api=lambda _endpoint: payloads.pop(0),
-        )
+        return HEALTH.check_workflow("owner/repository", "workflow.yml", "check", max_age,
+                                     display_title=title, now=NOW, api=lambda _endpoint: payloads.pop(0))
 
     def assert_status(self, expected: int, runs: list[object], **kwargs: object) -> None:
         self.assertEqual(self.check(runs, **kwargs)[0], expected)  # type: ignore[arg-type]
@@ -63,13 +41,8 @@ class AutomationHealthTest(unittest.TestCase):
     def test_active_run_requires_a_recent_completed_success(self) -> None:
         for status in HEALTH.ACTIVE_STATUSES:
             with self.subTest(status=status):
-                self.assert_status(
-                    HEALTH.HEALTHY,
-                    [run(run_id=2, status=status, conclusion=None), run(run_id=1)],
-                )
-                self.assert_status(
-                    HEALTH.UNHEALTHY, [run(status=status, conclusion=None)]
-                )
+                self.assert_status(HEALTH.HEALTHY, [run(run_id=2, status=status, conclusion=None), run(run_id=1)])
+                self.assert_status(HEALTH.UNHEALTHY, [run(status=status, conclusion=None)])
 
     def test_old_schedule_is_stale(self) -> None:
         self.assert_status(HEALTH.STALE, [run(conclusion="failure")], max_age=60)
@@ -81,10 +54,7 @@ class AutomationHealthTest(unittest.TestCase):
                 self.assert_status(HEALTH.UNHEALTHY, [payload], max_age=60)
 
     def test_active_run_cannot_mask_an_old_success(self) -> None:
-        payload = [
-            run(run_id=2, status="in_progress", conclusion=None),
-            run(run_id=1, created_at="2026-10-29T09:00:00Z"),
-        ]
+        payload = [run(run_id=2, status="in_progress", conclusion=None), run(run_id=1, created_at="2026-10-29T09:00:00Z")]
         self.assert_status(HEALTH.UNHEALTHY, payload, max_age=7200)
 
     def test_disabled_workflow_is_unhealthy(self) -> None:
@@ -92,16 +62,11 @@ class AutomationHealthTest(unittest.TestCase):
 
     def test_manual_or_wrong_title_cannot_prove_schedule_liveness(self) -> None:
         self.assert_status(HEALTH.STALE, [run(event="workflow_dispatch")])
-        self.assert_status(
-            HEALTH.STALE,
-            [run(title="Nightly cleanup")],
-            title="Dependency watchdog",
-        )
+        self.assert_status(HEALTH.STALE, [run(title="Nightly cleanup")], title="Dependency watchdog")
 
     def test_latest_failure_does_not_fall_back_to_old_success(self) -> None:
-        failure = run(run_id=2, conclusion="failure")
-        old_success = run(run_id=1, created_at="2026-10-29T10:00:00Z")
-        self.assert_status(HEALTH.UNHEALTHY, [old_success, failure])
+        failure, old_success = run(run_id=2, conclusion="failure"), run(run_id=1, created_at="2026-10-29T10:00:00Z")
+        self.assert_status(HEALTH.TARGET_FAILED, [old_success, failure])
 
     def test_expected_job_must_complete_successfully(self) -> None:
         for payload in (
@@ -110,9 +75,11 @@ class AutomationHealthTest(unittest.TestCase):
             jobs(conclusion="skipped"),
         ):
             with self.subTest(payload=payload):
-                self.assert_status(HEALTH.UNHEALTHY, [run()], job_payload=payload)
+                self.assert_status(HEALTH.TARGET_FAILED, [run()], job_payload=payload)
         with self.assertRaises(HEALTH.HealthError):
             self.check([run()], job_payload={"jobs": "invalid"})
+        with mock.patch.object(HEALTH, "check_workflow", return_value=(HEALTH.TARGET_FAILED, "failed")):
+            self.assertEqual(HEALTH.TARGET_FAILED, HEALTH.main(["--workflow", "workflow.yml", "--job", "check", "--max-age", "1", "--repository", "owner/repository"]))
 
     def test_malformed_responses_fail_closed(self) -> None:
         cases = (
@@ -134,14 +101,7 @@ class AutomationHealthTest(unittest.TestCase):
         with self.assertRaises(HEALTH.HealthError): self.check([run()], title=1)  # type: ignore[arg-type]
         with self.assertRaises(HEALTH.HealthError): self.check([run()], title="")
         with self.assertRaises(HEALTH.HealthError):
-            HEALTH.check_workflow(
-                "owner/repository",
-                "workflow.yml",
-                "check",
-                1,
-                now=NOW,
-                api=lambda _endpoint: ["unexpected"],
-            )
+            HEALTH.check_workflow("owner/repository", "workflow.yml", "check", 1, now=NOW, api=lambda _endpoint: ["unexpected"])
 
     def test_api_errors_do_not_leak_command_output(self) -> None:
         failed = subprocess.CompletedProcess(
@@ -175,13 +135,7 @@ class AutomationHealthTest(unittest.TestCase):
                     )
 
         with self.assertRaises(HEALTH.HealthError):
-            HEALTH.check_workflow(
-                "owner/repository",
-                "workflow.yml",
-                "check",
-                1,
-                now=datetime(2026, 10, 29, 12, 0),
-            )
+            HEALTH.check_workflow("owner/repository", "workflow.yml", "check", 1, now=datetime(2026, 10, 29, 12, 0))
 
 if __name__ == "__main__":
     unittest.main()
