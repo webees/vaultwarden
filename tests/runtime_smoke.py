@@ -140,7 +140,7 @@ def combined(result: subprocess.CompletedProcess[str]) -> str:
 
 def cleanup() -> None:
     for name in containers:
-        docker("rm", "--force", name, check=False)
+        docker("rm", "--force", "--volumes", name, check=False)
     for image in images:
         docker("rmi", "--force", image, check=False)
     for path in temp_dirs:
@@ -1237,7 +1237,7 @@ def check_apk_stub(work: Path, image: str) -> None:
     docker("cp", str(stub), f"{stub_container}:/sbin/apk")
     exec_in(stub_container, "chmod", "+x", "/sbin/apk")
     docker("commit", "--change", "ENTRYPOINT []", stub_container, stub_image)
-    docker("rm", "--force", stub_container)
+    docker("rm", "--force", "--volumes", stub_container)
     containers.remove(stub_container)
 
     result = run(str(REPO_ROOT / "scripts" / "ci" / "dependencies.sh"), "apk", stub_image, check=False)
@@ -1643,6 +1643,15 @@ RESTIC_LOG_MAX_BYTES=1000 RESTIC_LOG_DIR_MAX_BYTES=1000 BACKUP_MAX_USAGE_PERCENT
 set -- [0-9]*.log
 [ "$#" = 1 ]
 [ "$(wc -c <"$1")" -le 1000 ]
+mkdir /tmp/bin
+printf '%s\n' '#!/bin/sh' 'if [ "$1" = snapshots ]; then printf "%s\n" "$MESSAGE"; fi' >/tmp/bin/restic
+chmod +x /tmp/bin/restic
+export PATH="/tmp/bin:$PATH" RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo
+MESSAGE=-n /restic.sh snapshots >/tmp/output
+grep -Fxq -- '-n' /tmp/output
+MESSAGE='abcd1234  abcdefabcdef  files' /restic.sh snapshots >/tmp/output
+grep -Fq '[redacted-fly-machine-host]' /tmp/output
+if grep -Fq 'abcdefabcdef' /tmp/output ./*.log; then exit 1; fi
 """
     expect_shell(image, script, "logs remain private and are counted once", "incorrect log mode or early eviction")
 

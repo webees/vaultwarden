@@ -128,8 +128,7 @@ class RecurringMutationTest(unittest.TestCase):
         functions = "".join(extract_shell_function(source, name) for name in ("clear_stale_locks", "repository_access"))
         harness = r'''set -uo pipefail
 QUICK_TIMEOUT=5; MAX_LOG_BYTES=4096
-log() { "$@"; }
-redact() { :; }
+log() { printf '%s\n' "$1"; }
 timed() { shift; "$@"; }
 run() { local label="$1"; shift 2; "$@"; local rc=$?; [ "$rc" -eq 0 ] || exit "$rc"; }
 restic() {

@@ -62,16 +62,10 @@ while IFS= read -r -d '' record; do
     esac
 done < <(env -0)
 
-redact() {
-    local body="$1" value
-    for value in "${SENSITIVE_VALUES[@]}"; do body="${body//"$value"/<redacted>}"; done
-    printf '%s' "$body" | sed -E '/^[[:space:]]*[0-9a-fA-F]{8}[[:space:]]/ s/([[:space:]])[0-9a-fA-F]{12,}([[:space:]]|$)/\1[redacted-fly-machine-host]\2/g'
-}
-
 write_log_entry() {
     local body="$1" tmp
     tmp="$(mktemp "${LOG}.tmp.XXXXXX")" || return 1
-    { [ ! -f "$LOG" ] || tail -c "$MAX_LOG_BYTES" "$LOG"; printf '%s\n' "$body"; } \
+    { [ ! -s "$LOG" ] || tail -c "$MAX_LOG_BYTES" "$LOG"; printf '%s\n' "$body"; } \
         | tail -c "$MAX_LOG_BYTES" > "$tmp" && mv -f "$tmp" "$LOG" && printf '%s\n' "$body" && return 0
     rm -f "$tmp"
     echo "Error: cannot write bounded output to ${LOG}" >&2
@@ -79,11 +73,15 @@ write_log_entry() {
 }
 
 log() {
-    local body redacted rc
-    body="$({ "$@" 2>&1 | tail -c "$MAX_LOG_BYTES"; })"; rc=$?
-    if [ "$rc" -ne 0 ]; then echo "Error: cannot capture bounded log output" >&2; exit 2; fi
-    if ! redacted="$(redact "$body")"; then echo "Error: cannot redact log output" >&2; exit 2; fi
-    if [ -n "$redacted" ] && ! write_log_entry "$redacted"; then exit 2; fi
+    local body="$1" value LC_ALL=C
+    for value in "${SENSITIVE_VALUES[@]}"; do body="${body//"$value"/<redacted>}"; done
+    if [[ "$body" =~ [[:xdigit:]]{8}[[:space:]] ]]; then
+        body="$(sed -E '/^[[:space:]]*[0-9a-fA-F]{8}[[:space:]]/ s/([[:space:]])[0-9a-fA-F]{12,}([[:space:]]|$)/\1[redacted-fly-machine-host]\2/g' <<< "$body")" || exit 2
+    fi
+    if (( ${#body} > MAX_LOG_BYTES )); then
+        body="$(printf '%s' "$body" | tail -c "$MAX_LOG_BYTES")" || exit 2
+    fi
+    [ -z "$body" ] || write_log_entry "$body" || exit 2
 }
 
 log_safe() { ( log "$@" ) || :; }
@@ -104,10 +102,10 @@ heartbeat() {
     [ -z "${HEALTHCHECK_URL:-}" ] && return 0
     local suffix=""
     [ "${1:-ok}" = fail ] && suffix=/fail
-    curl -fsS -m 10 --retry 3 "${HEALTHCHECK_URL}${suffix}" >/dev/null 2>&1 || log_safe echo "Heartbeat ping failed"
+    curl -fsS -m 10 --retry 3 "${HEALTHCHECK_URL}${suffix}" >/dev/null 2>&1 || log_safe "Heartbeat ping failed"
 }
 
-die() { log echo "$1"; exit 2; }
+die() { log "$1"; exit 2; }
 alert_failure() { send_telegram "$1" || :; heartbeat fail; exit 2; }
 
 guard_failure() {
@@ -157,8 +155,8 @@ repository_access() {
     fi
     if [ "$rc" != 11 ] && ! [[ "$rc" = 1 && "$out" = *"repository is already locked"* ]]; then
         FAIL_EXIT="$rc"
-        log echo "Repository access FAIL (exit $rc)"
-        [ -z "$out" ] || log echo "$out"
+        log "Repository access FAIL (exit $rc)"
+        [ -z "$out" ] || log "$out"
         exit 2
     fi
     clear_stale_locks
@@ -170,8 +168,8 @@ send_mail() {
     local out rc
     out="$(set -o pipefail; timeout 45 mail -a "Content-Type: text/plain; charset=UTF-8" -s "[$APP_NAME] $1" "$SMTP_TO" < "$LOG" 2>&1 | tail -c "$MAX_LOG_BYTES")"
     rc=$?
-    if [ "$rc" -eq 0 ]; then log_safe echo "Alert email sent"; return 0; fi
-    log_safe echo "Alert email failed (exit ${rc})"; [ -z "$out" ] || log_safe redact "$out"
+    if [ "$rc" -eq 0 ]; then log_safe "Alert email sent"; return 0; fi
+    log_safe "Alert email failed (exit ${rc})"; [ -z "$out" ] || log_safe "$out"
     return 1
 }
 
@@ -186,13 +184,13 @@ send_telegram() {
     body="${out%$'\n'HTTP_STATUS=*}"
     if [ "$rc" -eq 0 ] && [ "$status" = 200 ] &&
         [ "$(printf '%s' "$body" | json_value "(SELECT group_concat(type) FROM json_each(body) WHERE key='ok')")" = true ]; then
-        log_safe echo "Telegram notification sent"
+        log_safe "Telegram notification sent"
         return 0
     fi
-    if [ "$rc" -ne 0 ]; then log_safe echo "Telegram notification failed (curl exit ${rc})"
-    elif [[ "$status" =~ ^[0-9]+$ ]] && [ "$status" != 000 ]; then log_safe echo "Telegram notification failed (HTTP ${status})"
-    else log_safe echo "Telegram notification failed (no HTTP response)"; fi
-    [ -z "$body" ] || log_safe echo "Telegram response <redacted>"
+    if [ "$rc" -ne 0 ]; then log_safe "Telegram notification failed (curl exit ${rc})"
+    elif [[ "$status" =~ ^[0-9]+$ ]] && [ "$status" != 000 ]; then log_safe "Telegram notification failed (HTTP ${status})"
+    else log_safe "Telegram notification failed (no HTTP response)"; fi
+    [ -z "$body" ] || log_safe "Telegram response <redacted>"
     return 1
 }
 
@@ -204,9 +202,9 @@ notify_test() {
     if [ -z "$TELEGRAM_BOT_TOKEN" ]; then
         failed="${failed:+${failed}; }TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must both be configured"
     fi
-    [ -z "$failed" ] || { log echo "Notification test cannot run: ${failed}"; return 2; }
-    if notify_rare "Notification test"; then log echo "Notification test passed"; return 0; fi
-    log echo "Notification test failed"
+    [ -z "$failed" ] || { log "Notification test cannot run: ${failed}"; return 2; }
+    if notify_rare "Notification test"; then log "Notification test passed"; return 0; fi
+    log "Notification test failed"
     return 1
 }
 
@@ -259,17 +257,17 @@ run_command() {
     local show_success="$1" label="$2" timeout_seconds="$3" output rc
     shift 3
     CURRENT_STEP="$label"
-    log printf '%s ' "$label"
+    log "$label"
     output="$(timed "$timeout_seconds" "$@" 2>&1 | tail -c "$MAX_LOG_BYTES")"
     rc=$?
     if [ "$rc" != 0 ]; then
         FAIL_EXIT="$rc"
-        log echo "FAIL (exit $rc)"
-        [ -z "$output" ] || log echo "$output"
+        log "FAIL (exit $rc)"
+        [ -z "$output" ] || log "$output"
         exit 2
     fi
-    log echo OK
-    [ "$show_success" != true ] || [ -z "$output" ] || log echo "$output"
+    log OK
+    [ "$show_success" != true ] || [ -z "$output" ] || log "$output"
 }
 
 run() { run_command false "$@"; }
@@ -395,7 +393,7 @@ restore() {
     fi
     run "Install restored data" "$LONG_TIMEOUT" cp -a "$target/data/." "$DATA/"
     touch "$DATA/restore-pending" || die "Cannot mark the restored database for startup"
-    log echo "Restart the machine to apply the pending restore"
+    log "Restart the machine to apply the pending restore"
 }
 
 restore_test() {
@@ -403,8 +401,8 @@ restore_test() {
     mv -T "$target/data/backup.bak" "$target/data/db.sqlite3" || die "Cannot stage the drill database"
     run "Restore sentinel" "$QUICK_TIMEOUT" sqlite3 "$target/data/db.sqlite3" \
         "CREATE TABLE drill_sentinel(v TEXT); INSERT INTO drill_sentinel VALUES('restore-drill');"
-    printf '{"signups_allowed": false}\n' > "$target/restore-drill-config.json" || { log echo "Unable to write the restore drill config"; exit 2; }
-    log echo "Restore cold boot"
+    printf '{"signups_allowed": false}\n' > "$target/restore-drill-config.json" || { log "Unable to write the restore drill config"; exit 2; }
+    log "Restore cold boot"
     boot_log="$target/boot.log"
     if (
         cd "$target" || exit 1
@@ -420,15 +418,15 @@ restore_test() {
         done
         [ "$boot_ok" = 1 ]
     ) 2>&1 | tail -c "$MAX_LOG_BYTES" >"$boot_log"; then
-        log echo OK
+        log OK
     else
-        log echo FAIL
-        log redact "$(< "$boot_log")"
+        log FAIL
+        log "$(< "$boot_log")"
         exit 2
     fi
     [ "$(sqlite3 -readonly "$target/data/db.sqlite3" 'SELECT v FROM drill_sentinel')" = restore-drill ] \
         || die "The cold boot did not keep the restored database"
-    log echo "The cold boot kept the restored database"
+    log "The cold boot kept the restored database"
 }
 
 verify() {
@@ -450,7 +448,7 @@ check_freshness() {
             if ! [[ "$UPDATED_AT" =~ ^[1-9][0-9]{0,17}$ ]] || (( now < UPDATED_AT || now - UPDATED_AT > limit || LAST_SUCCESS > now )); then
                 alert_failure "Backup start time is invalid or overdue"
             fi
-            log echo "Backup is still running"
+            log "Backup is still running"
             ;;
         failed) (( LAST_SUCCESS && now - LAST_SUCCESS <= limit )) || alert_failure "Backup state is failed" ;;
         unknown) [ "$LAST_SUCCESS" = 0 ] || alert_failure "Backup marker state is inconsistent" ;;
@@ -458,12 +456,12 @@ check_freshness() {
     esac
     if [ "$LAST_SUCCESS" = 0 ]; then
         uptime="$(cut -d. -f1 /proc/uptime 2>/dev/null)" || uptime=""
-        [[ "$uptime" =~ ^[0-9]{1,16}$ ]] || { log echo "Cannot determine the instance age"; guard_failure "Cannot determine the instance age"; }
-        [ "$uptime" -ge "$limit" ] || { log echo "No backup recorded yet and this instance is ${uptime}s old"; return 0; }
+        [[ "$uptime" =~ ^[0-9]{1,16}$ ]] || { log "Cannot determine the instance age"; guard_failure "Cannot determine the instance age"; }
+        [ "$uptime" -ge "$limit" ] || { log "No backup recorded yet and this instance is ${uptime}s old"; return 0; }
     fi
     age=$((now - LAST_SUCCESS))
-    [ "$age" -ge 0 ] || { log echo "Last successful backup is stamped in the future (${age}s); the clock or ${STATUS_FILE} cannot be trusted"; guard_failure "last_success is in the future (${age}s)" "Backup marker is in the future"; }
-    log echo "Last successful backup was ${age}s ago (limit ${limit}s)"
+    [ "$age" -ge 0 ] || { log "Last successful backup is stamped in the future (${age}s); the clock or ${STATUS_FILE} cannot be trusted"; guard_failure "last_success is in the future (${age}s)" "Backup marker is in the future"; }
+    log "Last successful backup was ${age}s ago (limit ${limit}s)"
     [ "$age" -le "$limit" ] || guard_failure "No successful backup for ${age}s" "Backup stale"
 }
 
@@ -471,7 +469,7 @@ check_disk() {
     local limit="${BACKUP_MAX_USAGE_PERCENT:-85}" used
     used="$(df -P "$DATA" | awk 'NR == 2 {sub(/%$/, "", $5); print $5}')" && [[ "$used" =~ ^[0-9]{1,3}$ ]] \
         || guard_failure "Cannot read the usage of $DATA"
-    log echo "$DATA is ${used}% full (limit ${limit}%)"
+    log "$DATA is ${used}% full (limit ${limit}%)"
     [ "$used" -lt "$limit" ] || guard_failure "Data volume is ${used}% full"
 }
 
