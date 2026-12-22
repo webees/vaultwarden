@@ -138,7 +138,9 @@ restic() {
             calls="$(grep -c '^cat config$' "$TRACE" || :)"
             case "$MODE:$calls" in
                 uninitialized_init:1|uninitialized_read:1) return 10 ;;
-                lock_once:2|unlock_failure:2) return 0 ;;
+                lock_once:2|lock_code:2|unlock_failure:2) return 0 ;;
+                lock_code:1) return 11 ;;
+                denied:1) echo "repository is already locked" >&2; return 12 ;;
                 lock_persist:*|lock_once:1|unlock_failure:1) echo "repository is already locked" >&2; return 1 ;;
                 *) echo "network unavailable" >&2; return 1 ;;
             esac ;;
@@ -149,6 +151,8 @@ restic() {
 ''' + functions + '\nrepository_access "$ALLOW_INIT"'
         cases = (
             ("lock_once", "", 0, ("cat config", "unlock", "cat config")),
+            ("lock_code", "", 0, ("cat config", "unlock", "cat config")),
+            ("denied", "", 2, ("cat config",)),
             ("repository_error", "", 2, ("cat config",)),
             ("unlock_failure", "", 7, ("cat config", "unlock")),
             ("lock_persist", "", 1, ("cat config", "unlock", "cat config")),
@@ -243,7 +247,7 @@ restic() {
         self.assertEqual(scan_for_sensitive_data("xv" + "x-leak"), ["legacy application prefix"])
         history = "\n".join(subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=True).stdout
                             for command in (["git", "log", "--all", "--format=%B"],
-                                            ["git", "log", "--all", "-p", "--", ".", ":(exclude).github"]))
+                                            ["git", "log", "--all", "--format=", "-p"]))
         self.assertEqual(scan_for_sensitive_data(history), [])
 
 
