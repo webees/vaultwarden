@@ -144,5 +144,5 @@ Use `tests/performance.py --write-baseline` and `--baseline` on the same host to
 
 ## License
 
-This repository is MIT licensed; see [LICENSE](LICENSE). Vaultwarden and packaged components retain their upstream licenses.
+This repository is licensed under the MIT + NO CLAUDE License (MITNC-1.0); see [LICENSE](LICENSE). Vaultwarden and packaged components retain their upstream licenses.
 See [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
