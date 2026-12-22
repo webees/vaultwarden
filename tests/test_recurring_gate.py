@@ -125,11 +125,10 @@ class RecurringContractTest(unittest.TestCase):
 class RecurringMutationTest(unittest.TestCase):
     def test_repository_access_recovers_only_from_explicit_lock(self) -> None:
         source = RESTIC.read_text(encoding="utf-8")
-        functions = "".join(extract_shell_function(source, name) for name in ("clear_stale_locks", "repository_access"))
+        function = extract_shell_function(source, "repository_access")
         harness = r'''set -uo pipefail
 QUICK_TIMEOUT=5; MAX_LOG_BYTES=4096
-log() { "$@"; }
-redact() { :; }
+log() { printf '%s\n' "$1"; }
 timed() { shift; "$@"; }
 run() { local label="$1"; shift 2; "$@"; local rc=$?; [ "$rc" -eq 0 ] || exit "$rc"; }
 restic() {
@@ -138,7 +137,9 @@ restic() {
             calls="$(grep -c '^cat config$' "$TRACE" || :)"
             case "$MODE:$calls" in
                 uninitialized_init:1|uninitialized_read:1) return 10 ;;
-                lock_once:2|unlock_failure:2) return 0 ;;
+                lock_once:2|lock_code:2|unlock_failure:2) return 0 ;;
+                lock_code:1) return 11 ;;
+                denied:1) echo "repository is already locked" >&2; return 12 ;;
                 lock_persist:*|lock_once:1|unlock_failure:1) echo "repository is already locked" >&2; return 1 ;;
                 *) echo "network unavailable" >&2; return 1 ;;
             esac ;;
@@ -146,9 +147,11 @@ restic() {
         init) return 0 ;;
     esac
 }
-''' + functions + '\nrepository_access "$ALLOW_INIT"'
+''' + function + '\nrepository_access "$ALLOW_INIT"'
         cases = (
             ("lock_once", "", 0, ("cat config", "unlock", "cat config")),
+            ("lock_code", "", 0, ("cat config", "unlock", "cat config")),
+            ("denied", "", 2, ("cat config",)),
             ("repository_error", "", 2, ("cat config",)),
             ("unlock_failure", "", 7, ("cat config", "unlock")),
             ("lock_persist", "", 1, ("cat config", "unlock", "cat config")),
@@ -243,7 +246,7 @@ restic() {
         self.assertEqual(scan_for_sensitive_data("xv" + "x-leak"), ["legacy application prefix"])
         history = "\n".join(subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=True).stdout
                             for command in (["git", "log", "--all", "--format=%B"],
-                                            ["git", "log", "--all", "-p", "--", ".", ":(exclude).github"]))
+                                            ["git", "log", "--all", "--format=", "-p"]))
         self.assertEqual(scan_for_sensitive_data(history), [])
 
 

@@ -3,143 +3,176 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import unittest
+from unittest import mock
+
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts/ci/validate_action_pin_update.py"
+with mock.patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
+    import validate_action_pin_update as validator
 
-
-def load_module():
-    spec = importlib.util.spec_from_file_location("validate_action_pin_update", SCRIPT)
-    if spec is None or spec.loader is None:
-        raise AssertionError("could not load action pin validator")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-VALIDATOR = load_module()
+WORKFLOW = ".github/workflows/validate.yml"
+COMPOSITE = ".github/actions/expire_tags/action.yml"
+ACTION = "actions/checkout"
 OLD = "a" * 40
 NEW = "b" * 40
+HUNK = "@@ -10,1 +10,1 @@"
+REMOVED = f"-      - uses: {ACTION}@{OLD} # v4"
+ADDED = f"+      - uses: {ACTION}@{NEW} # v5"
+PIN_PATCH = f"{HUNK}\n{REMOVED}\n{ADDED}"
+INVALID_PIN = "only complete remote Action pin lines may change"
+CHANGED_ACTION = "an update may not change indentation or Action identity"
 
 
-def file_entry(
-    name: str = ".github/workflows/validate.yml",
-    patch: str | None = None,
-    status: str = "modified",
-):
-    return {
-        "filename": name,
-        "status": status,
-        "patch": patch
-        if patch is not None
-        else f"@@ -10,1 +10,1 @@\n-      - uses: actions/checkout@{OLD} # v4\n+      - uses: actions/checkout@{NEW} # v5",
-    }
+def file_entry(name: str = WORKFLOW, **fields: object) -> dict[str, object]:
+    return {"filename": name, "status": "modified", "patch": PIN_PATCH, **fields}
 
 
 class ActionPinUpdateTest(unittest.TestCase):
+    def assert_rejected(self, patch: str, reason: str) -> None:
+        errors = validator.validate([file_entry(patch=patch)])
+        self.assertIn(f"{WORKFLOW}: {reason}", errors)
+
     def test_accepts_same_action_sha_and_comment_update(self) -> None:
-        self.assertEqual(VALIDATOR.validate([file_entry()]), [])
-        self.assertEqual(
-            VALIDATOR.validate([file_entry(".github/actions/expire_tags/action.yml")]),
-            [],
-        )
-        workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
-        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", workflow)
-        self.assertIn("scripts/ci/validate_action_pin_update.py", workflow)
-        workflows = (ROOT / ".github/workflows").glob("*.yml")
-        self.assertEqual([p.name for p in workflows if "pull_request_target:" in p.read_text()], ["dependency_updates.yml"])
+        nested = PIN_PATCH.replace(ACTION, "owner/repo/.github/actions/build")
+        self.assertEqual(validator.validate([file_entry(), file_entry(COMPOSITE, patch=nested)]), [])
+
+    def test_patch_matches_each_supplied_github_count(self) -> None:
+        counts = {"additions": 1, "deletions": 1, "changes": 2}
+        both = PIN_PATCH + "\n" + PIN_PATCH.replace("10,1", "20,1")
+        full = file_entry(patch=both, additions=2, deletions=2, changes=4)
+        self.assertEqual(validator.validate([full, file_entry(COMPOSITE, **counts)]), [])
+        errors = validator.validate([{**full, "patch": PIN_PATCH}])
+        self.assertEqual(errors, [f"{WORKFLOW}: patch does not match GitHub {key}" for key in counts])
+        for field, expected in counts.items():
+            self.assertEqual(validator.validate([file_entry(**{field: expected})]), [])
+            for value in (expected + 1, 0, True, float(expected), str(expected), None):
+                with self.subTest(field=field, value=value):
+                    errors = validator.validate([file_entry(**{field: value})])
+                    self.assertEqual(errors, [f"{WORKFLOW}: patch does not match GitHub {field}"])
+
+    def test_only_dependency_updates_validates_the_trusted_base_before_merge(self) -> None:
+        workflows = ROOT / ".github/workflows"
+        targets = [
+            path.name
+            for path in workflows.iterdir()
+            if path.suffix in (".yml", ".yaml")
+            and "pull_request_target:" in path.read_text(encoding="utf-8")
+        ]
+        self.assertEqual(targets, ["dependency_updates.yml"])
+        workflow = (workflows / targets[0]).read_text(encoding="utf-8")
+        job = workflow.partition("\n  dependabot_automerge:\n")[2]
+        job = re.split(r"\n  [\w-]+:", job, maxsplit=1)[0]
+        commands = "\n".join(line for line in job.splitlines() if not line.lstrip().startswith("#"))
+        base = commands.find("ref: ${{ github.event.pull_request.base.sha }}")
+        validate = commands.find("python3 scripts/ci/validate_action_pin_update.py")
+        merge = commands.find("gh pr merge ")
+        self.assertGreaterEqual(base, 0, "missing trusted base ref")
+        self.assertGreater(validate, base, "missing pin validation after fetching the base")
+        self.assertGreater(merge, validate, "missing merge after pin validation")
 
     def test_rejects_any_non_pin_change(self) -> None:
-        patch = (
-            f"@@ -10,2 +10,2 @@\n-      - uses: actions/checkout@{OLD} # v4\n"
-            f"+      - uses: actions/checkout@{NEW} # v5\n"
-            "-      run: echo unsafe\n+      run: echo changed"
-        )
-        errors = VALIDATOR.validate([file_entry(patch=patch)])
-        self.assertTrue(any("only complete remote Action pin lines" in error for error in errors))
+        patch = PIN_PATCH.replace("10,1", "10,2") + "\n-      run: echo unsafe\n+      run: echo changed"
+        self.assert_rejected(patch, INVALID_PIN)
 
     def test_rejects_action_identity_or_indentation_change(self) -> None:
-        patch = (
-            f"@@ -10,1 +10,1 @@\n-      - uses: actions/checkout@{OLD} # v4\n"
-            f"+        uses: evil/checkout@{NEW} # v5"
-        )
-        errors = VALIDATOR.validate([file_entry(patch=patch)])
-        self.assertTrue(any("identity" in error for error in errors))
+        changes = {
+            "indentation only": ADDED.replace("+ ", "+   "),
+            "Action only": ADDED.replace("actions/", "evil/"),
+            "step marker only": ADDED.replace("- uses:", "  uses:"),
+            "Action and step marker": f"+        uses: evil/checkout@{NEW} # v5",
+        }
+        for change, added in changes.items():
+            with self.subTest(change=change):
+                self.assert_rejected(f"{HUNK}\n{REMOVED}\n{added}", CHANGED_ACTION)
 
-    def test_rejects_short_sha_missing_comment_and_local_action(self) -> None:
-        for replacement in (
-            "uses: actions/checkout@abcdef # v5",
-            f"uses: actions/checkout@{NEW}",
-            f"uses: ./.github/actions/local@{NEW} # v5",
+    def test_rejects_short_sha_and_missing_comment(self) -> None:
+        for added in (ADDED.replace(NEW, "abcdef"), ADDED.removesuffix(" # v5")):
+            with self.subTest(added=added):
+                self.assert_rejected(f"{HUNK}\n{REMOVED}\n{added}", INVALID_PIN)
+
+    def test_rejects_non_remote_action_paths(self) -> None:
+        local = "./.github/actions/local"
+        sha_only = PIN_PATCH.replace("# v5", "# v4")
+        for action in (
+            "ownerless", local, "../local", "/local/action", r".\local", "owner//build",
+            "owner/.", "owner/repo/..", "owner/../build", "owner/repo/./build",
         ):
-            with self.subTest(replacement=replacement):
-                patch = (
-                    f"@@ -10,1 +10,1 @@\n-      - uses: actions/checkout@{OLD} # v4\n"
-                    f"+      - {replacement}"
-                )
-                self.assertTrue(VALIDATOR.validate([file_entry(patch=patch)]))
+            with self.subTest(action=action):
+                self.assert_rejected(sha_only.replace(ACTION, action), INVALID_PIN)
+        self.assert_rejected(f"{HUNK}\n{REMOVED}\n{ADDED.replace(ACTION, local)}", INVALID_PIN)
 
     def test_rejects_incomplete_pairs_and_same_sha(self) -> None:
-        same = f"@@ -10,1 +10,1 @@\n-      - uses: actions/checkout@{OLD} # v4\n+      - uses: actions/checkout@{OLD} # v4"
-        added_only = f"@@ -10,1 +10,1 @@\n+      - uses: actions/checkout@{NEW} # v5"
-        moved = (
-            f"@@ -10,1 +10,0 @@\n-      - uses: actions/checkout@{OLD} # v4\n"
-            f"@@ -20,0 +20,1 @@\n+      - uses: actions/checkout@{NEW} # v5"
-        )
-        self.assertTrue(VALIDATOR.validate([file_entry(patch=same)]))
-        self.assertTrue(VALIDATOR.validate([file_entry(patch=added_only)]))
-        self.assertTrue(VALIDATOR.validate([file_entry(patch=moved)]))
+        for version in ("v4", "v5"):
+            with self.subTest(version=version):
+                same = f"{HUNK}\n{REMOVED}\n+      - uses: {ACTION}@{OLD} # {version}"
+                self.assert_rejected(same, "Action pin did not change")
 
-    def test_rejects_unapproved_paths_deleted_files_and_missing_patch(self) -> None:
-        for entry in (
-            file_entry(".github/dependabot.yml"),
-            file_entry("scripts/run.sh"),
-            file_entry(status="added"),
-            {"filename": ".github/workflows/validate.yml", "status": "modified"},
+        moved = f"@@ -10,1 +10,0 @@\n{REMOVED}\n@@ -20,0 +20,1 @@\n{ADDED}"
+        unpaired = "Action pin removals and additions must be paired within each hunk"
+        for patch in (f"{HUNK}\n{ADDED}", f"{HUNK}\n{REMOVED}", moved):
+            with self.subTest(patch=patch):
+                self.assert_rejected(patch, unpaired)
+
+    def test_rejects_unapproved_paths_and_non_modified_files(self) -> None:
+        for name in (
+            ".github/dependabot.yml", "scripts/run.sh", r".github/workflows/..\bad.yml",
+            ".github/actions/./action.yml", ".github/actions/../action.yml",
         ):
-            with self.subTest(entry=entry):
-                self.assertTrue(VALIDATOR.validate([entry]))
+            with self.subTest(name=name):
+                self.assertEqual(validator.validate([file_entry(name)]), [f"unexpected path: {name!r}"])
+        for status in ("added", "removed"):
+            with self.subTest(status=status):
+                errors = validator.validate([file_entry(status=status)])
+                self.assertEqual(errors, [f"{WORKFLOW}: only modified files are allowed"])
 
-    def test_rejects_missing_or_oversized_payload(self) -> None:
-        self.assertTrue(VALIDATOR.validate([]))
-        self.assertTrue(
-            VALIDATOR.validate(
-                [
-                    {
-                        "filename": ".github/workflows/validate.yml",
-                        "status": "modified",
-                        "patch": "x" * (VALIDATOR.MAX_PATCH_BYTES + 1),
-                    }
-                ]
-            )
+    def test_rejects_missing_files_or_patch(self) -> None:
+        self.assertEqual(validator.validate([]), ["pull request has no changed files"])
+        missing = {"filename": WORKFLOW, "status": "modified"}
+        expected = [f"{WORKFLOW}: GitHub did not return a reviewable patch"]
+        for entry in (missing, file_entry(patch="")):
+            with self.subTest(entry=entry):
+                self.assertEqual(validator.validate([entry]), expected)
+
+    def test_patch_limit_counts_utf8_bytes(self) -> None:
+        limit = 128 * 1024
+        patch = f"@@ -10,2 +10,2 @@\n{REMOVED}\n{ADDED}\n # caf\u00e9 "
+        at_limit = patch + "x" * (limit - len(patch.encode("utf-8")))
+        self.assertEqual(validator.validate([file_entry(patch=at_limit)]), [])
+        self.assertEqual(
+            validator.validate([file_entry(patch=at_limit + "x")]),
+            [f"{WORKFLOW}: patch exceeds {limit} bytes"],
         )
 
     def test_cli_accepts_paginated_api_output_and_rejects_invalid_json(self) -> None:
-        env = {**dict(__import__("os").environ), "PYTHONDONTWRITEBYTECODE": "1"}
-        valid = subprocess.run(
-            [sys.executable, str(SCRIPT)],
-            input=json.dumps([[file_entry()]]),
-            text=True,
-            capture_output=True,
-            env=env,
-            check=False,
-        )
-        self.assertEqual(valid.returncode, 0, valid.stderr)
-        invalid = subprocess.run(
-            [sys.executable, str(SCRIPT)],
-            input="not-json",
-            text=True,
-            capture_output=True,
-            env=env,
-            check=False,
-        )
+        def run(payload: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-B", str(SCRIPT)], input=payload, text=True, capture_output=True
+            )
+
+        pages = [[file_entry()], [file_entry(COMPOSITE)]]
+        for count in (1, 2):
+            with self.subTest(pages=count):
+                valid = run(json.dumps(pages[:count]))
+                self.assertEqual(valid.returncode, 0, valid.stderr)
+                self.assertEqual(valid.stdout, f"validated {count} Action pin update file(s)\n")
+                self.assertEqual(valid.stderr, "")
+
+        rejected = run(json.dumps([[file_entry()], [file_entry("scripts/run.sh")]]))
+        self.assertEqual(rejected.returncode, 1)
+        self.assertEqual(rejected.stdout, "")
+        self.assertEqual(rejected.stderr, "action pin update: unexpected path: 'scripts/run.sh'\n")
+
+        invalid = run("not-json")
         self.assertEqual(invalid.returncode, 1)
+        self.assertEqual(invalid.stdout, "")
+        self.assertIn("action pin update: Expecting value", invalid.stderr)
 
 
 if __name__ == "__main__":

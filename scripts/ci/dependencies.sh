@@ -1,5 +1,5 @@
 #!/bin/bash
-# CI dependency resolver: dependencies.sh <base|tools|compare|apply|apk|rebuild-needed> [args...]
+# Resolve and validate pinned dependencies and published container images.
 set -euo pipefail
 
 cd "$(dirname "$0")/../.."
@@ -16,7 +16,7 @@ usage_error() { echo "$*" >&2; exit 2; }
 emit() { printf '%s=%s\n' "$1" "$2" >> "${GITHUB_OUTPUT:-/dev/stdout}"; }
 
 validate_timeout() {
-    [[ "$1" =~ ^[1-9][0-9]*$ ]] || fail "$2 must be a positive integer number of seconds"
+    [[ "$1" =~ ^[1-9][0-9]{0,3}$ ]] || fail "$2 must be a positive integer number of seconds (up to 9999)"
 }
 
 fetch() {
@@ -24,27 +24,16 @@ fetch() {
     curl -fsSL --max-time "$HTTP_TIMEOUT" --retry 2 --retry-delay 2 "$@"
 }
 
-gh_api() {
-    validate_timeout "$GH_TIMEOUT" DEPS_GH_TIMEOUT
-    if command -v timeout >/dev/null 2>&1; then
-        timeout -k 2 "$GH_TIMEOUT" gh api "$@"
-    elif command -v gtimeout >/dev/null 2>&1; then
-        gtimeout -k 2 "$GH_TIMEOUT" gh api "$@"
-    else
-        fail "gh api requires timeout or gtimeout to enforce DEPS_GH_TIMEOUT"
-    fi
+bounded() {
+    local timeout_var="$1" duration="$2" grace="$3" runner
+    shift 3
+    validate_timeout "$duration" "DEPS_$timeout_var"
+    runner="$(command -v timeout || command -v gtimeout)" || fail "$1 requires timeout or gtimeout to enforce DEPS_$timeout_var"
+    "$runner" -k "$grace" "$duration" "$@"
 }
 
-docker_bounded() {
-    validate_timeout "$DOCKER_TIMEOUT" DEPS_DOCKER_TIMEOUT
-    if command -v timeout >/dev/null 2>&1; then
-        timeout -k 5 "$DOCKER_TIMEOUT" docker "$@"
-    elif command -v gtimeout >/dev/null 2>&1; then
-        gtimeout -k 5 "$DOCKER_TIMEOUT" docker "$@"
-    else
-        fail "docker requires timeout or gtimeout to enforce DEPS_DOCKER_TIMEOUT"
-    fi
-}
+gh_api() { bounded GH_TIMEOUT "$GH_TIMEOUT" 2 gh api "$@"; }
+docker_bounded() { bounded DOCKER_TIMEOUT "$DOCKER_TIMEOUT" 5 docker "$@"; }
 
 pin() {
     [[ "$1" =~ ^[A-Za-z0-9_]+$ ]] || usage_error "pin: '${1:-}' is not a valid pin name"
@@ -120,40 +109,22 @@ base() {
 }
 
 tools() {
-    local arch release tag url urls
-    release="$(gh_api "${GH_API}/aptible/supercronic/releases?per_page=100" \
-        --jq '[.[] | {tag_name, prerelease, draft, assets}]' | jq -c '
-            def version:
-                .tag_name[1:] | split(".") as $parts
-                | [($parts[0] | tonumber), ($parts[1] | tonumber),
-                   (($parts[2] // "0") | tonumber)];
-            [.[]
-             | select(.prerelease == false and .draft == false)
-             | select((.tag_name | type) == "string"
-                      and (.tag_name | test("^v[0-9]+(\\.[0-9]+){1,2}$")))]
-            | sort_by(version) | last // empty
-        ')"
-    jq -e 'type == "object"
-        and (.tag_name | type == "string" and test("^v[0-9]+(\\.[0-9]+){1,2}$"))
-        and (.prerelease == false)
-        and (.draft == false)
-        and (.assets | type == "array")' >/dev/null 2>&1 <<< "$release" \
-        || fail "malformed supercronic release metadata"
-    tag="$(jq -r .tag_name <<< "$release")"
-    for arch in amd64 arm64; do
-        urls="$(jq -r --arg name "supercronic-linux-${arch}" '
-            [.assets[] | select(.name == $name) | .browser_download_url]
-            | if length == 1 and (.[0] | type == "string") then .[0] else empty end
-        ' <<< "$release")"
-        if [ -z "$urls" ] || [[ "$urls" == *$'\n'* ]]; then
-            fail "supercronic release ${tag}: missing or ambiguous ${arch} asset"
-        fi
-        url="$urls"
-        [[ "$url" =~ ^https://github\.com/aptible/supercronic/releases/download/${tag}/supercronic-linux-${arch}$ ]] \
-            || fail "untrusted download URL for supercronic ${arch}"
-        emit "supercronic_sha_${arch}" "$(fetch "$url" | sha256sum | cut -d' ' -f1)"
-    done
-    emit supercronic_version "$tag"
+    local pins
+    pins="$(gh_api "${GH_API}/aptible/supercronic/releases?per_page=100" | jq -ser '
+        def checksum($arch):
+            "supercronic-linux-\($arch)" as $name | .tag_name as $tag
+            | [.assets[] | select(.name == $name)] | select(length == 1) | .[0]
+            | select(.browser_download_url == "https://github.com/aptible/supercronic/releases/download/\($tag)/\($name)")
+            | .digest | strings | select(test("^sha256:[0-9a-f]{64}\\z")) | ltrimstr("sha256:");
+        select(length == 1) | .[0] | arrays
+        | map(select(.prerelease == false and .draft == false)
+              | select(.tag_name | strings | test("^v[0-9]+(\\.[0-9]+){1,2}\\z")))
+        | max_by(.tag_name[1:] | split(".") | map(tonumber))
+        | select(.assets | type == "array")
+        | checksum("amd64") as $amd | checksum("arm64") as $arm | select($amd != $arm)
+        | "supercronic_sha_amd64=\($amd)\nsupercronic_sha_arm64=\($arm)\nsupercronic_version=\(.tag_name)"')" \
+        || fail "invalid Supercronic release or asset digests"
+    printf '%s\n' "$pins" >> "${GITHUB_OUTPUT:-/dev/stdout}"
 }
 
 compare() {
@@ -202,19 +173,44 @@ apk() {
     local image="$1" rows count
     rows="$(docker_bounded run --rm "$image" sh -c \
         'apk update >/dev/null 2>&1 || { echo "apk update failed" >&2; exit 1; }; apk version -v -l "<" || { echo "apk version failed" >&2; exit 1; }' \
-        | awk 'NF == 3 {print $1, $3}')"
-    count="$(grep -c . <<< "$rows" || true)"
+        | awk '
+            !NF { next }
+            NR == 1 && NF == 2 && $1 == "Installed:" && $2 == "Available:" { next }
+            NF == 3 && $3 ~ /^[0-9]/ && (($1 ~ /.-[0-9]/ && $2 == "<") || $2 ~ /^[0-9]/) {
+                print $1, $3
+                next
+            }
+            { print "malformed apk version output" > "/dev/stderr"; exit 1 }
+        ')"
+    count="$(awk 'NF { n++ } END { print n+0 }' <<< "$rows")"
     {
         printf 'count=%s\nrows<<APK_EOF\n%s\nAPK_EOF\n' "$count" "$rows"
     } >> "${GITHUB_OUTPUT:-/dev/stdout}"
     printf 'upgradable packages: %s\n%s\n' "$count" "$rows"
 }
 
+# Inspect one registry response so the index and both child digests cannot race.
+manifest() {
+    local record
+    record="$(docker_bounded buildx imagetools inspect "$1:$2" --format '{{json .Manifest}}' |
+        jq -ser --arg image "$1" '
+            def digest: strings | select(test("^sha256:[0-9a-f]{64}\\z"));
+            def child($arch):
+                [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)]
+                | select(length == 1) | .[0].digest | digest;
+            select(length == 1) | .[0]
+            | (.digest | digest) as $index
+            | child("amd64") as $amd | child("arm64") as $arm
+            | select(([$index, $amd, $arm] | unique | length) == 3)
+            | "index=\($index)\ndigest=\($amd)\nimage=\($image)@\($amd)"')" || fail "invalid multi-platform image: $1:$2"
+    printf '%s\n' "$record"
+}
+
 rebuild_needed() {
     local base_count="${1:-}" published_count="${2:-}"
-    [[ "$base_count" =~ ^[0-9]+$ && "$published_count" =~ ^[0-9]+$ ]] \
+    [[ $# == 2 && "$base_count" =~ ^[0-9]+$ && "$published_count" =~ ^[0-9]+$ ]] \
         || usage_error "usage: dependencies.sh rebuild-needed <base-count> <published-count>"
-    [ "$published_count" -ne 0 ] \
+    [[ "$published_count" =~ [1-9] ]] \
         || { echo "no rebuild needed: the published image has no package upgrades"; return 1; }
     echo "rebuild needed: ${published_count} package upgrade(s) remain in the published image (pinned base reports ${base_count})"
 }
@@ -225,6 +221,7 @@ case "${1:-}" in
     compare)        shift; compare "$@" ;;
     apply)          shift; apply "$@" ;;
     apk)            shift; apk "$@" ;;
+    manifest)       shift; manifest "$@" ;;
     rebuild-needed) shift; rebuild_needed "$@" ;;
-    *)              usage_error "usage: dependencies.sh <base|tools|compare|apply|apk|rebuild-needed> [args...]" ;;
+    *)              usage_error "usage: dependencies.sh <base|tools|compare|apply|apk|manifest|rebuild-needed> [args...]" ;;
 esac

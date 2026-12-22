@@ -31,25 +31,20 @@ on:
   schedule:
     - cron: '41 */2 * * *'
 
-permissions:
-  actions: write
-  contents: write
-  pull-requests: write
+permissions: {}
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
-  FLY_LOG_REDACT: |
-    s/fdaa:[0-9a-fA-F:]+/[redacted-fly-private-ipv6]/g
-    s/([Uu]pdating[[:space:]]+)[0-9a-fA-F]{12,}([[:space:]]+\[[^]]+\])/\1[redacted-fly-machine-id]\2/g
-    s/(([Mm]achine[[:space:]]+[Ii][Dd][[:space:]]*:[[:space:]]*|[Mm]achine[[:space:]]+[Cc]onfig[[:space:]]+for[[:space:]]+|[Ll]ease[[:space:]]+for[[:space:]]+|[Mm]achine[[:space:]]+)(img_)?)[[:alnum:]_-]{12,}/\1[redacted-fly-machine-id]/g
-    /[Mm]achine/ s/("(id|[Mm]achine[Ii][Dd])"[[:space:]]*:[[:space:]]*")[^"]+/\1[redacted-fly-machine-id]/g
-    s/(([Ii]mage[[:space:]]+[Ii][Dd][[:space:]]*:[[:space:]]*|[Ii]mage[[:space:]]+)(img_)?)[[:alnum:]_-]{12,}/\1[redacted-fly-image-id]/g
-    s/(img|app|vol|org|mach)_[[:alnum:]_-]+/[redacted-fly-id]/g
-    /^[[:space:]]*[0-9a-fA-F]{8}[[:space:]]/ s/([[:space:]])[0-9a-fA-F]{12,}([[:space:]]|$)/\1[redacted-fly-machine-host]\2/g
 
 concurrency:
-  group: dependency_updates
+  # All writers of deps/upstream serialize. Each failed build gets its own notification.
+  group: >-
+    dependency_updates-${{
+      github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success' && format('notify-{0}', github.run_id) ||
+      github.event_name == 'pull_request_target' && format('pr-{0}', github.event.pull_request.number) ||
+      github.event_name == 'workflow_dispatch' && github.event.inputs.operation != 'none' && format('operation-{0}', github.event.inputs.operation) ||
+      'check' }}
   cancel-in-progress: false
 
 jobs:
@@ -59,8 +54,13 @@ jobs:
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') ||
       (github.event_name == 'workflow_dispatch' && github.event.inputs.operation == 'none')
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    # Scheduled updates merge automatically; manual runs opt in.
+    timeout-minutes: 90
+    permissions:
+      actions: write
+      checks: read
+      contents: write
+      pull-requests: write
+      statuses: read
     env:
       AUTO_MERGE: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_run' || inputs.auto_merge }}
     steps:
@@ -153,20 +153,16 @@ jobs:
             exit 1
           fi
 
-      - name: Update the pins and validate the build
-        if: steps.changed.outputs.changed == 'true'
+      # The required validate job builds the PR image and runs the Caddy and runtime checks.
+      - name: Update the Dockerfile pins
+        if: steps.compare.outputs.changed == 'true'
         run: |
-          if [ '${{ steps.compare.outputs.changed }}' = true ]; then
-            scripts/ci/dependencies.sh apply \
-              VAULTWARDEN_VERSION="${{ steps.base.outputs.version }}" \
-              VAULTWARDEN_DIGEST="${{ steps.base.outputs.digest }}" \
-              SUPERCRONIC_VERSION="${{ steps.tools.outputs.supercronic_version }}" \
-              SUPERCRONIC_SHA256_amd64="${{ steps.tools.outputs.supercronic_sha_amd64 }}" \
-              SUPERCRONIC_SHA256_arm64="${{ steps.tools.outputs.supercronic_sha_arm64 }}"
-          fi
-          timeout 900 docker build --tag dependency-check:local .
-          timeout 60 docker run --rm --entrypoint caddy dependency-check:local \
-            validate --config /Caddyfile --adapter caddyfile
+          scripts/ci/dependencies.sh apply \
+            VAULTWARDEN_VERSION="${{ steps.base.outputs.version }}" \
+            VAULTWARDEN_DIGEST="${{ steps.base.outputs.digest }}" \
+            SUPERCRONIC_VERSION="${{ steps.tools.outputs.supercronic_version }}" \
+            SUPERCRONIC_SHA256_amd64="${{ steps.tools.outputs.supercronic_sha_amd64 }}" \
+            SUPERCRONIC_SHA256_arm64="${{ steps.tools.outputs.supercronic_sha_arm64 }}"
 
       - name: Open the dependency PR
         id: pr
@@ -185,9 +181,12 @@ jobs:
         run: |
           set -euo pipefail
           branch="deps/upstream"
+          ref="refs/heads/$branch"
+          # An empty lease only permits creating a branch that is still absent.
+          lease="$(timeout 30 git ls-remote --refs origin "$ref" | cut -f1)"
+          [[ -z "$lease" || "$lease" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid dependency branch tip" >&2; exit 1; }
           title="chore(deps): update upstream dependencies"
           body_file="${RUNNER_TEMP:-/tmp}/pr-body.md"
-          echo "branch=${branch}" >> "$GITHUB_OUTPUT"
 
           {
             echo "Automated dependency check."
@@ -226,21 +225,29 @@ jobs:
             esac
           done < <(git diff --cached --name-only -z)
           git commit -m "chore(deps): update pinned upstream dependencies"
-          timeout 120 git push --force origin "$branch"
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-          open_pr="$(timeout 30 gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" \
-            --state open --json number --jq '.[0].number // empty')"
-          if [ -n "$open_pr" ]; then
-            timeout 60 gh pr edit "$open_pr" --repo "$GITHUB_REPOSITORY" \
+          sha="$(git rev-parse HEAD)"
+          timeout 120 git push --force-with-lease="$ref:$lease" origin "HEAD:$ref"
+          find_pr() {
+            timeout 30 gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+              --state open --json number,headRefOid,isCrossRepository |
+              jq -er --arg sha "$sha" '
+                map(select(.isCrossRepository == false)) | if length == 0 then ""
+                elif length == 1 and .[0].headRefOid == $sha then .[0].number
+                else error("dependency PR head changed") end'
+          }
+          number="$(find_pr)"
+          if [ -n "$number" ]; then
+            timeout 60 gh pr edit "$number" --repo "$GITHUB_REPOSITORY" \
               --title "$title" --body-file "$body_file"
             echo "updated the existing open PR for ${branch}"
           else
             timeout 60 gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
               --title "$title" \
               --body-file "$body_file"
+            number="$(find_pr)"
           fi
-          echo "number=$(timeout 30 gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" \
-            --state open --json number --jq '.[0].number // empty')" >> "$GITHUB_OUTPUT"
+          [[ "$number" =~ ^[1-9][0-9]*$ ]] || { echo "no open dependency PR" >&2; exit 1; }
+          printf 'number=%s\nsha=%s\n' "$number" "$sha" >> "$GITHUB_OUTPUT"
 
       - name: Release the held validate run
         if: steps.changed.outputs.changed == 'true'
@@ -249,18 +256,30 @@ jobs:
           SHA: ${{ steps.pr.outputs.sha }}
         run: |
           set -euo pipefail
-          for _ in {1..18}; do
-            id="$(timeout 30 gh api \
-              "repos/${GITHUB_REPOSITORY}/actions/runs?event=pull_request&head_sha=${SHA}&per_page=20" \
-              --jq '[.workflow_runs[] | select(.path == ".github/workflows/validate.yml" and .conclusion == "action_required")] | first | .id // empty')" || id=""
-            if [ -n "$id" ]; then
-              timeout 30 gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${id}/approve" >/dev/null
-              echo "released the held pull_request run ${id}"
-              exit 0
-            fi
-            sleep 10
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid validate head SHA" >&2; exit 1; }
+          deadline=$((SECONDS + 5 * 60))
+          while (( SECONDS < deadline )); do
+            run="$(timeout 30 gh api \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/validate.yml/runs?event=pull_request&head_sha=${SHA}&per_page=20" |
+              jq -er --arg sha "$SHA" '
+                if (.workflow_runs | type) != "array" then error("invalid validate runs") else . end |
+                [.workflow_runs[] | select(.event == "pull_request" and .head_sha == $sha
+                  and .path == ".github/workflows/validate.yml")] | max_by(.id) |
+                if . == null then "missing"
+                elif (.id | type) != "number" or .id <= 0 then error("invalid validate run id")
+                elif .conclusion == "action_required" then .id
+                elif .conclusion == "success" or (.conclusion == null and
+                  (.status | IN("requested", "queued", "pending", "waiting", "in_progress"))) then "started"
+                else error("required validation failed") end')"
+            case "$run" in
+              started) exit 0 ;;
+              missing) sleep 10; continue ;;
+            esac
+            [[ "$run" =~ ^[1-9][0-9]*$ ]] || { echo "invalid validate run id" >&2; exit 1; }
+            timeout 30 gh api -X POST "repos/${GITHUB_REPOSITORY}/actions/runs/${run}/approve" >/dev/null
+            exit 0
           done
-          echo "the held pull_request run did not appear" >&2; exit 1
+          echo "validate did not appear for $SHA" >&2; exit 1
 
       - name: Arm auto-merge on the dependency PR
         id: arm
@@ -275,58 +294,66 @@ jobs:
           [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid dependency pull request head SHA" >&2; exit 1; }
           timeout 60 gh pr merge "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
             --squash --delete-branch --auto --match-head-commit "$HEAD_SHA"
-          for _ in {1..18}; do
-            count="$(timeout 30 gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
-              --json statusCheckRollup --jq '.statusCheckRollup | length')"
-            [[ "$count" =~ ^[0-9]+$ ]] || { echo "invalid status-check count" >&2; exit 1; }
-            [ "$count" -eq 0 ] || { echo "auto-merge armed; ${count} status check(s) registered"; exit 0; }
-            sleep 10
-          done
-          echo "status checks did not register before the deadline" >&2; exit 1
 
       - name: Build and deploy after the merge
-        if: >-
-          always() &&
-          steps.changed.outputs.changed == 'true' &&
-          steps.pr.outcome == 'success' &&
-          steps.arm.outcome == 'success' &&
-          env.AUTO_MERGE == 'true'
+        if: steps.arm.outcome == 'success'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.pr.outputs.sha }}
         run: |
           set -euo pipefail
-          [ -n "$NUMBER" ] || { echo "no dependency pull request number recorded" >&2; exit 1; }
-          state=""
-          for _ in {1..80}; do
-            pr="$(timeout 30 gh pr view "$NUMBER" --repo "$GITHUB_REPOSITORY" --json state,statusCheckRollup)"
-            state="$(jq -r '.state // empty' <<< "$pr")"
-            [ "$state" = MERGED ] && break
-            failed="$(jq -r '[.statusCheckRollup[]? | select((.name // .context) == "validate")]
-              | length > 0 and all(.[]; .status == "COMPLETED" and .conclusion != "SUCCESS")' <<< "$pr")"
-            [ "$failed" = true ] && { echo "dependency pull request required validation failed" >&2; exit 1; }
+          [[ "$NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || {
+            echo "invalid dependency PR number or head SHA" >&2; exit 1
+          }
+          # Allow 15 minutes in the queue plus validate's 30-minute execution limit.
+          deadline=$((SECONDS + 45 * 60))
+          while (( SECONDS < deadline )); do
+            merge_sha="$(timeout 30 gh pr view "$NUMBER" --repo "$GITHUB_REPOSITORY" \
+              --json state,statusCheckRollup,headRefOid,mergeCommit,baseRefName |
+              jq -er --arg head "$HEAD_SHA" '
+                if .headRefOid != $head or .baseRefName != "main" then error("dependency PR head or base changed")
+                elif .state == "CLOSED" then error("dependency PR closed without merging")
+                elif .state != "OPEN" and .state != "MERGED" then error("invalid dependency PR state")
+                else . end |
+                [.statusCheckRollup[]? | select((.name // .context) == "validate")] as $checks |
+                if any($checks[]; (.status == "COMPLETED" and .conclusion != "SUCCESS")
+                  or .state == "FAILURE" or .state == "ERROR") then error("required validation failed")
+                elif .state == "OPEN" then "OPEN"
+                elif (.statusCheckRollup | type) != "array" or ($checks | length) == 0
+                  or any($checks[]; .status != "COMPLETED" or .conclusion != "SUCCESS")
+                then error("merged PR lacks successful validation")
+                elif (.mergeCommit.oid | type) != "string" or (.mergeCommit.oid | length) != 40
+                then error("missing or invalid merge commit")
+                else .mergeCommit.oid end')"
+            [ "$merge_sha" = OPEN ] || break
             sleep 15
           done
-          [ "$state" = MERGED ] || { echo "dependency pull request did not merge" >&2; exit 1; }
-          merge_sha="$(timeout 30 gh pr view "$NUMBER" --repo "$GITHUB_REPOSITORY" \
-            --json mergeCommit --jq '.mergeCommit.oid // empty')"
-          [[ "$merge_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "merged dependency pull request has no commit SHA" >&2; exit 1; }
+          [ "$merge_sha" != OPEN ] || { echo "timed out waiting for dependency PR #$NUMBER to merge" >&2; exit 1; }
+          [[ "$merge_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "dependency PR did not produce a merge SHA" >&2; exit 1; }
 
-          # A normal merge emits a push build. Dispatch only if GitHub did not create it.
-          run_id=""
-          for _ in {1..12}; do
+          # A normal merge emits a push build. Check main again immediately before a fallback dispatch.
+          for attempt in {1..12}; do
+            if (( attempt > 1 )); then sleep 10; fi
             run_id="$(timeout 30 gh api \
-              "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${merge_sha}&event=push&per_page=20" \
-              --jq '[.workflow_runs[] | select(.path == ".github/workflows/build_and_deploy.yml") | .id] | first // empty')"
-            [ -n "$run_id" ] && break
-            sleep 10
+              "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${merge_sha}&event=push&per_page=20&branch=main" |
+              jq -er --arg sha "$merge_sha" '
+                .workflow_runs as $runs |
+                if ($runs | type) != "array" or (.total_count // ($runs | length)) != ($runs | length)
+                  or any($runs[]; .event != "push" or .head_sha != $sha or .head_branch != "main"
+                    or (.path | type) != "string" or (.id | type) != "number")
+                then error("invalid or incomplete push runs")
+                else [$runs[] | select(.path == ".github/workflows/build_and_deploy.yml")][0].id // "missing" end')"
+            if [ "$run_id" != missing ]; then
+              [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || { echo "invalid push run id" >&2; exit 1; }
+              echo "push build already exists for ${merge_sha}: run ${run_id}"
+              exit 0
+            fi
           done
-          if [ -n "$run_id" ]; then
-            echo "push build already exists for ${merge_sha}: run ${run_id}"
-          else
-            timeout 60 gh workflow run build_and_deploy.yml --repo "$GITHUB_REPOSITORY" --ref main
-            echo "dispatched the build after no push run appeared for ${merge_sha}"
-          fi
+          tip="$(timeout 30 gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          [ "$tip" = "$merge_sha" ] || { echo "main no longer points to the dependency merge" >&2; exit 1; }
+          timeout 60 gh workflow run build_and_deploy.yml --repo "$GITHUB_REPOSITORY" --ref main
+          echo "dispatched the build after no push run appeared for ${merge_sha}"
 
       - name: Rebuild when only Alpine packages moved
         if: >-
@@ -341,6 +368,9 @@ jobs:
           set -euo pipefail
           if scripts/ci/dependencies.sh rebuild-needed "$APK_COUNT" "$PUBLISHED_APK_COUNT"; then
             timeout 60 gh workflow run build_and_deploy.yml --repo "$GITHUB_REPOSITORY" --ref main
+          else
+            status=$?
+            [ "$status" -eq 1 ] || exit "$status"
           fi
 
   dependabot_automerge:
@@ -386,14 +416,6 @@ jobs:
 
           timeout 60 gh pr merge "$PR_NUMBER" --repo "$REPOSITORY" \
             --squash --delete-branch --auto --match-head-commit "$HEAD_SHA"
-          for _ in {1..18}; do
-            count="$(timeout 30 gh pr view "$PR_NUMBER" --repo "$REPOSITORY" \
-              --json statusCheckRollup --jq '.statusCheckRollup | length')"
-            [[ "$count" =~ ^[0-9]+$ ]] || { echo "invalid status-check count" >&2; exit 1; }
-            [ "$count" -eq 0 ] || { echo "auto-merge armed; ${count} status check(s) registered"; exit 0; }
-            sleep 10
-          done
-          echo "status checks did not register before the deadline" >&2; exit 1
 
   fly_operation:
     if: >-
@@ -444,29 +466,7 @@ jobs:
 
       - name: Resolve the latest published amd64 image
         id: published
-        run: |
-          set -euo pipefail
-          digest="$(timeout 120 docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}:latest" \
-            --format '{{range .Manifest.Manifests}}{{if eq .Platform.Architecture "amd64"}}{{.Digest}}{{end}}{{end}}')"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
-            echo "::error::latest published amd64 digest is missing or malformed" >&2
-            exit 1
-          }
-          echo "image=${REGISTRY}/${IMAGE_NAME}@${digest}" >> "$GITHUB_OUTPUT"
-
-      - name: Verify scheduled automation health
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          python3 scripts/ci/automation_health.py \
-            --workflow ghcr_cleanup.yml --job dependency_watchdog \
-            --display-title "Dependency watchdog" \
-            --max-age 64800
-          python3 scripts/ci/automation_health.py \
-            --workflow ghcr_cleanup.yml --job cleanup \
-            --display-title "Nightly cleanup" \
-            --max-age 172800
+        run: scripts/ci/dependencies.sh manifest "$REGISTRY/$IMAGE_NAME" latest >> "$GITHUB_OUTPUT"
 
       - name: Verify production release and runtime health
         env:
@@ -474,53 +474,22 @@ jobs:
           FLY_APP: ${{ secrets.FLY_APP }}
           EXPECTED_IMAGE: ${{ steps.published.outputs.image }}
         run: |
+          OPERATION=verify-production bash scripts/ci/run_fly_operation.sh
+
+      - name: Verify scheduled automation health
+        if: ${{ !cancelled() }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
           set -euo pipefail
-          : "${FLY_APP:?repository secret FLY_APP must hold the Fly app name}"
-          : "${EXPECTED_IMAGE:?the latest published image digest is missing}"
-          releases="$(timeout 60 flyctl releases --app "$FLY_APP" --json 2>&1 | sed -E "$FLY_LOG_REDACT")"
-          status="$(timeout 60 flyctl status --app "$FLY_APP" --json 2>&1 | sed -E "$FLY_LOG_REDACT")"
-          jq -e 'type == "array" and length > 0' <<< "$releases" >/dev/null || {
-            echo "::error::Fly releases did not return a non-empty JSON array" >&2
-            exit 1
-          }
-          jq -e 'type == "object" and (.Machines | type) == "array"' <<< "$status" >/dev/null || {
-            echo "::error::Fly status did not return the expected JSON object" >&2
-            exit 1
-          }
-          latest_image="$(jq -r '
-            if type == "array" then sort_by(.Version) | last else empty end
-            | .ImageRef // empty
-          ' <<< "$releases")"
-          [[ "$latest_image" =~ ^[A-Za-z0-9._:/-]+@sha256:[0-9a-f]{64}$ ]] || {
-            echo "::error::the latest Fly release has no valid image digest" >&2
-            exit 1
-          }
-          [ "$latest_image" = "$EXPECTED_IMAGE" ] || {
-            echo "::error::the latest Fly release does not match the latest published image" >&2
-            exit 1
-          }
-          jq -e '
-            (if type == "array" then sort_by(.Version) | last else null end) as $latest
-            | ($latest != null)
-              and (all(.[]; (.InProgress // false) == false))
-              and (($latest.Status // "" | ascii_downcase) == "complete")
-              and (($latest.InProgress // false) == false)
-              and (($latest.ImageRef // "") != "")
-          ' <<< "$releases" >/dev/null
-          jq -e --arg image "$latest_image" '
-            ((.Status // "" | ascii_downcase) == "deployed")
-            and ((.Machines | length) > 0)
-            and all(.Machines[];
-              ((.state // "" | ascii_downcase) == "started")
-              and ((.host_status // "" | ascii_downcase) == "ok")
-              and (((.image_ref.registry // "") + "/"
-                + (.image_ref.repository // "") + "@"
-                + (.image_ref.digest // "")) == $image)
-              and ((.checks | length) > 0)
-              and all(.checks[]; ((.status // "" | ascii_downcase) == "passing"))
-            )
-          ' <<< "$status" >/dev/null
-          echo "Production audit passed for ${latest_image}"
+          result=0
+          timeout 90 python3 scripts/ci/automation_health.py \
+            --workflow ghcr_cleanup.yml --job dependency_watchdog \
+            --display-title "Dependency watchdog" --max-age 64800 || result=1
+          timeout 90 python3 scripts/ci/automation_health.py \
+            --workflow ghcr_cleanup.yml --job cleanup \
+            --display-title "Nightly cleanup" --max-age 172800 || result=1
+          exit "$result"
 
   notify_failure:
     # Wait for every work job so the reported state is final.
@@ -595,36 +564,25 @@ jobs:
           message="$(printf '<b>Workflow failed</b>\n%s\n\n<b>Job status</b>\n<code>build</code>: %s\n<code>check</code>: %s\n<code>dependabot_automerge</code>: %s\n<code>fly_operation</code>: %s\n<code>production_audit</code>: %s\n\n<b>Commit</b>: <code>%s</code>\n<b>Event</b>: <code>%s</code>\n\n<a href="%s">View Actions run details</a>' \
             "$workflow_name" "$BUILD_RESULT" "$CHECK_RESULT" "$DEPENDABOT_RESULT" "$OPERATION_RESULT" "$AUDIT_RESULT" \
             "${SHA:0:12}" "$event_name" "$RUN_URL")"
-          set +e
-          out="$({
-            curl --silent --show-error --max-time 15 --write-out '\nHTTP_STATUS=%{http_code}' \
-              --request POST \
-              --data-urlencode "chat_id=${chat_id}" \
-              --data-urlencode "parse_mode=HTML" \
-              --data-urlencode "text=${message}" \
-              --data-urlencode "disable_web_page_preview=true" \
-              "https://api.telegram.org/bot${token}/sendMessage" 2>&1
-            printf '\nCURL_RC=%s\n' "$?"
-          } | tail -c 65536)"
-          set -e
-          rc="${out##*CURL_RC=}"
-          rc="${rc%%$'\n'*}"
-          out="${out%$'\n'CURL_RC=*}"
-          out="${out%$'\n'}"
-          status="$(printf '%s\n' "$out" | sed -n 's/^HTTP_STATUS=//p' | tail -n 1)"
-          body="$(printf '%s\n' "$out" | sed '/^HTTP_STATUS=/d')"
-          safe_body="${body//"$token"/<redacted>}"
-          safe_body="${safe_body//"$chat_id"/<redacted>}"
-          if [ "$rc" -ne 0 ]; then
-            echo "::error::Telegram failure alert transport failed (curl exit ${rc}): ${safe_body:-no diagnostic}" >&2
-            exit 1
-          fi
-          if [ "$status" != "200" ]; then
-            echo "::error::Telegram failure alert rejected (HTTP ${status:-unknown}): ${safe_body:-no response body}" >&2
-            exit 1
-          fi
-          if ! printf '%s' "$body" | python3 -c 'import json,sys; data=json.load(sys.stdin); raise SystemExit(0 if isinstance(data, dict) and data.get("ok") is True else 1)'; then
-            echo "::error::Telegram failure alert rejected (HTTP ${status}): ${safe_body:-no success response}" >&2
+          if ! curl --silent --max-time 15 --max-filesize 65536 --write-out '\nHTTP_STATUS=%{http_code}' \
+            --data-urlencode "chat_id=${chat_id}" \
+            --data-urlencode "parse_mode=HTML" \
+            --data-urlencode "text=${message}" \
+            --data-urlencode "disable_web_page_preview=true" \
+            "https://api.telegram.org/bot${token}/sendMessage" 2>/dev/null | python3 -c '
+          import json, sys
+          def unique(pairs):
+              obj = dict(pairs)
+              if len(obj) != len(pairs):
+                  raise ValueError("duplicate key")
+              return obj
+          body, _, status = sys.stdin.buffer.read(65553).rpartition(b"\nHTTP_STATUS=")
+          if status != b"200" or len(body) > 65536:
+              sys.exit(1)
+          result = json.loads(body, object_pairs_hook=unique)
+          sys.exit(0 if isinstance(result, dict) and result.get("ok") is True else 1)
+          ' 2>/dev/null; then
+            echo "::error::Telegram delivery failed" >&2
             exit 1
           fi
           echo "Telegram failure alert sent"

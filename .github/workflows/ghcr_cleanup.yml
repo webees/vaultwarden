@@ -15,12 +15,38 @@ permissions:
   packages: write
 
 jobs:
-  cleanup:
+  # A concurrency group keeps just one pending job. Wait outside the registry
+  # group so a maintenance run cannot replace a publisher already waiting there.
+  registry_window:
     if: github.event_name != 'schedule' || github.event.schedule == '17 3 * * *'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    permissions:
+      actions: read
+    steps:
+      - name: Wait for active publishers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/build_and_deploy.yml/runs"
+          for _ in {1..75}; do
+            active="$(timeout 30 gh api "$runs?status=in_progress&per_page=1" --jq '.total_count')"
+            [[ "$active" =~ ^[0-9]+$ ]] || { echo "invalid publisher count" >&2; exit 1; }
+            if [ "$active" = 0 ]; then
+              exit 0
+            fi
+            sleep 60
+          done
+          echo "::error::registry still busy; refusing to displace a pending publisher" >&2
+          exit 1
+
+  cleanup:
+    needs: registry_window
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     concurrency:
-      # Serialize only the registry mutation with image builds.
+      # The check above cannot prevent a simultaneous start. Keep the shared write lock.
       group: ghcr-registry
       cancel-in-progress: false
     steps:
@@ -47,11 +73,19 @@ jobs:
             ')"
           caches="$(timeout 90 gh api --paginate \
             "repos/${GITHUB_REPOSITORY}/actions/caches?per_page=100" \
-            | jq -r --arg cutoff "$cutoff" '
-              .actions_caches[]
-              | select(.last_accessed_at < $cutoff)
-              | select(.key | test("^(buildkit-|index-buildkit-)"))
-              | .id
+            | jq -nr --arg cutoff "$cutoff" '
+              def utc_seconds:
+                if type != "string" then error("missing cache timestamp") else . end
+                | sub("\\.[0-9]{1,9}Z\\z"; "Z")
+                | if (fromdateiso8601 | todateiso8601) == . then .
+                  else error("invalid cache timestamp") end;
+              ($cutoff | utc_seconds) as $limit
+              | inputs.actions_caches[]
+              | select(.ref == "refs/heads/main")
+              | select(.key | test("^(index-)?buildkit-.+"))
+              | select((.last_accessed_at | utc_seconds) < $limit)
+              | if (.id | type == "number" and . > 0 and floor == .) then .id
+                else error("invalid cache id") end
             ')"
           for id in $artifacts; do
             [[ "$id" =~ ^[1-9][0-9]*$ ]] || { echo "invalid artifact id" >&2; exit 1; }
@@ -97,16 +131,16 @@ jobs:
         run: |
           set -euo pipefail
           check_and_restart() {
-            local workflow="$1" job="$2" max_age="$3" result
-            set +e
-            timeout 45 python3 scripts/ci/automation_health.py \
-              --workflow "$workflow" --job "$job" --max-age "$max_age"
-            result=$?
-            set -e
+            local workflow="$1" job="$2" max_age="$3" result=0
+            timeout 90 python3 scripts/ci/automation_health.py \
+              --workflow "$workflow" --job "$job" --max-age "$max_age" || result=$?
             case "$result" in
               0) ;;
               3)
-                timeout 60 gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref main
+                if ! timeout 60 gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref main; then
+                  echo "::error::failed to dispatch stale ${workflow}" >&2
+                  return 1
+                fi
                 echo "dispatched stale ${workflow}"
                 ;;
               4)
@@ -118,5 +152,7 @@ jobs:
                 ;;
             esac
           }
-          check_and_restart build_and_deploy.yml rebuild_check 691200
-          check_and_restart dependency_updates.yml check 64800
+          failed=0
+          check_and_restart build_and_deploy.yml rebuild_check 691200 || failed=1
+          check_and_restart dependency_updates.yml check 64800 || failed=1
+          exit "$failed"

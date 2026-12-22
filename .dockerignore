@@ -10,6 +10,9 @@
 .env*
 .github
 README.md
+CONTRIBUTING.md
+SECURITY.md
+docs
 GOAL.md
 LICENSE
 fly.toml

@@ -3,4 +3,4 @@
 45 * * * * /restic.sh check-freshness
 35 * * * * /restic.sh check-disk
 30 3 1 * * /restic.sh verify
-15 4 1 * * /restic.sh restore-test
+30 4 1 * * /restic.sh restore-test
