@@ -49,7 +49,7 @@ Deployment passes only when the newest release is complete, every machine runs t
 and all health checks pass. Timestamp tags expire after 30 days; legacy Docker build records and stale
 build caches are removed nightly. Unavailable or malformed automation evidence fails closed, while a stale schedule triggers one bounded recovery.
 
-Dependabot checks pinned Actions daily; only same-Action SHA/comment updates auto-merge, and stale bot PRs expire after 30 days.
+Dependabot checks pinned Actions daily; only same-Action SHA/comment updates auto-merge, and stale bot PRs expire after 30 days. Public repositories require a repository Actions policy allowing `pull_request_target` only for the dependency workflow.
 Every two hours the dependency workflow checks official Vaultwarden, Supercronic, Alpine packages, and Cloudflare ranges,
 opens or refreshes one protected PR, and verifies the live release, digest, machines, health, `validate`, and cleanup freshness. The weekly rebuild skips build and deploy unless the published image has pending package upgrades.
 

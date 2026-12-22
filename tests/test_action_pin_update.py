@@ -52,6 +52,8 @@ class ActionPinUpdateTest(unittest.TestCase):
         workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
         self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", workflow)
         self.assertIn("scripts/ci/validate_action_pin_update.py", workflow)
+        workflows = (ROOT / ".github/workflows").glob("*.yml")
+        self.assertEqual([p.name for p in workflows if "pull_request_target:" in p.read_text()], ["dependency_updates.yml"])
 
     def test_rejects_any_non_pin_change(self) -> None:
         patch = (
