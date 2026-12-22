@@ -58,7 +58,6 @@ COPY config/crontab \
     scripts/container/restic.sh \
     /
 COPY scripts/container/entrypoint/ /entrypoint/
-RUN chmod +x /entrypoint.sh /services.sh /restic.sh
 
 ENTRYPOINT []
 CMD ["/entrypoint.sh"]

@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import io
 import os
 from pathlib import Path
-import stat
+import smtplib
+import socket
+import ssl
 import subprocess
 import tempfile
 import unittest
@@ -22,224 +25,200 @@ TELEGRAM_CHAT_ID = "@notification_selftest"
 
 
 def write_executable(path: Path, body: str) -> None:
-    path.write_text(body, encoding="utf-8")
-    path.chmod(path.stat().st_mode | stat.S_IXUSR)
+    path.write_text("#!/bin/sh\nset -eu\n" + body, encoding="utf-8")
+    path.chmod(0o700)
 
 
-def run_notify_test(
-    *,
-    smtp_to: str = SMTP_TO,
-    telegram_token: str = TELEGRAM_TOKEN,
-    telegram_chat_id: str = TELEGRAM_CHAT_ID,
-    mail_exit: int = 0,
-    mail_stderr: str = "",
-    curl_status: str = "200",
-    curl_body: str = '{"ok":true}',
-    curl_exit: int = 0,
-) -> tuple[subprocess.CompletedProcess[str], tuple[str, ...], str, tuple[str, ...]]:
-    with tempfile.TemporaryDirectory() as temporary:
-        root = Path(temporary)
-        bin_dir = root / "bin"
-        tmp_dir = root / "tmp"
-        log_dir = root / "logs"
-        bin_dir.mkdir()
-        tmp_dir.mkdir()
-        log_dir.mkdir()
-        mail_args_file = root / "mail-args"
-        mail_body_file = root / "mail-body"
-        curl_args_file = root / "curl-args"
-
-        write_executable(
-            bin_dir / "timeout",
-            """#!/bin/sh
-shift
-exec "$@"
-""",
-        )
-        write_executable(
-            bin_dir / "mail",
-            """#!/bin/sh
+def notification_environment(root: Path) -> dict[str, str]:
+    write_executable(root / "timeout", 'test "$1" = 45\nshift\nexec "$@"\n')
+    write_executable(root / "mail", r"""
+cat > /dev/null
 printf '%s\n' "$@" > "$MAIL_ARGS_FILE"
-cat > "$MAIL_BODY_FILE"
 printf '%s' "$MAIL_STDERR" >&2
 exit "$MAIL_EXIT"
-""",
-        )
-        write_executable(
-            bin_dir / "curl",
-            """#!/bin/sh
-printf '%s\n' "$*" > "$CURL_ARGS_FILE"
+""")
+    write_executable(root / "curl", r"""
+printf '%s\n' "$@" > "$CURL_ARGS_FILE"
 printf '%s\nHTTP_STATUS=%s\n' "$CURL_BODY" "$CURL_STATUS"
 exit "$CURL_EXIT"
-""",
-        )
-
-        environment = os.environ.copy()
-        for name in (
-            "SMTP_TO",
-            "SMTP_PASSWORD",
-            "TELEGRAM_BOT_TOKEN",
-            "TELEGRAM_CHAT_ID",
-            "TMPDIR",
-        ):
-            environment.pop(name, None)
-        environment.update(
-            {
-                "MAIL_ARGS_FILE": str(mail_args_file),
-                "MAIL_BODY_FILE": str(mail_body_file),
-                "MAIL_EXIT": str(mail_exit),
-                "MAIL_STDERR": mail_stderr,
-                "CURL_ARGS_FILE": str(curl_args_file),
-                "CURL_BODY": curl_body,
-                "CURL_EXIT": str(curl_exit),
-                "CURL_STATUS": curl_status,
-                "FLY_APP_NAME": "notification-test-app",
-                "PATH": f"{bin_dir}:{environment['PATH']}",
-                "RESTIC_LOG_DIR": str(log_dir),
-                "SMTP_HOST": "smtp.example.invalid",
-                "SMTP_PASSWORD": SMTP_PASSWORD,
-                "SMTP_TO": smtp_to,
-                "SMTP_USERNAME": "smtp-user@example.invalid",
-                "TMPDIR": str(tmp_dir),
-                "TELEGRAM_BOT_TOKEN": telegram_token,
-                "TELEGRAM_CHAT_ID": telegram_chat_id,
-            }
-        )
-        result = subprocess.run(
-            ["bash", "scripts/container/restic.sh", "notify-test"],
-            cwd=REPO_ROOT,
-            env=environment,
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
-        )
-        mail_args = (
-            tuple(mail_args_file.read_text(encoding="utf-8").splitlines())
-            if mail_args_file.exists()
-            else ()
-        )
-        curl_args = (
-            curl_args_file.read_text(encoding="utf-8").strip()
-            if curl_args_file.exists()
-            else ""
-        )
-        leftovers = tuple(str(path.relative_to(tmp_dir)) for path in tmp_dir.iterdir())
-        return result, mail_args, curl_args, leftovers
+""")
+    (root / "tmp").mkdir()
+    return {
+        "PATH": f"{root}:{os.environ['PATH']}",
+        "TMPDIR": str(root / "tmp"),
+        "RESTIC_LOG_DIR": str(root / "logs"),
+        "FLY_APP_NAME": "notification-test-app",
+        "SMTP_HOST": "smtp.example.invalid",
+        "SMTP_USERNAME": "smtp-user@example.invalid",
+        "SMTP_PASSWORD": SMTP_PASSWORD,
+        "SMTP_TO": SMTP_TO,
+        "TELEGRAM_BOT_TOKEN": TELEGRAM_TOKEN,
+        "TELEGRAM_CHAT_ID": TELEGRAM_CHAT_ID,
+        "MAIL_ARGS_FILE": str(root / "mail-args"),
+        "MAIL_EXIT": "0",
+        "MAIL_STDERR": "",
+        "CURL_ARGS_FILE": str(root / "curl-args"),
+        "CURL_BODY": '{"ok":true}',
+        "CURL_EXIT": "0",
+        "CURL_STATUS": "200",
+    }
 
 
 class NotificationDeliveryTest(unittest.TestCase):
+    def run_notify_test(self, expected: int, **settings: str | None) -> str:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            settings = notification_environment(root) | settings
+            environment = {key: value for key, value in settings.items() if value is not None}
+            result = subprocess.run(
+                ["bash", "scripts/container/restic.sh", "notify-test"],
+                cwd=REPO_ROOT, env=environment, capture_output=True, text=True, timeout=15,
+            )
+            output = result.stderr + result.stdout
+            logs = "".join(path.read_text(encoding="utf-8") for path in (root / "logs").glob("*.log"))
+            for key, value in environment.items():
+                if value and key.startswith(("SMTP_", "TELEGRAM_")):
+                    self.assertFalse(value in output or value in logs, f"{key} leaked")
+            self.assertEqual(result.returncode, expected)
+            self.assertFalse(any((root / "tmp").iterdir()), "notification left scratch files")
+            mail, curl = root / "mail-args", root / "curl-args"
+            if expected == 2:
+                self.assertFalse(mail.exists() or curl.exists(), "delivery started before validation")
+                return output
+
+            subject = "[notification-test-app] Notification test"
+            mail_args = mail.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(mail_args[-3:] == ["-s", subject, SMTP_TO], "wrong mail subject or address")
+            curl_args = curl.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage" in curl_args)
+            for field in (f"chat_id={TELEGRAM_CHAT_ID}", f"text={subject}", "disable_web_page_preview=true"):
+                self.assertTrue(("--data-urlencode", field) in zip(curl_args, curl_args[1:]))
+            self.assertEqual("Notification test passed" in output, expected == 0)
+            self.assertEqual("Notification test failed" in output, expected == 1)
+            return output
+
     def test_notify_test_delivers_both_channels_and_cleans_scratch_files(self) -> None:
-        result, mail_args, curl_args, leftovers = run_notify_test()
+        output = self.run_notify_test(0, CURL_BODY='{"result":{},"ok":true}')
+        self.assertIn("Alert email sent", output)
+        self.assertIn("Telegram notification sent", output)
 
-        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertTrue(
-            any("Notification test" in argument for argument in mail_args), mail_args
-        )
-        self.assertIn("--data-urlencode", curl_args)
-        self.assertIn("disable_web_page_preview=true", curl_args)
-        self.assertIn("https://api.telegram.org/", curl_args)
-        self.assertIn("Alert email sent", result.stderr + result.stdout)
-        self.assertIn("Telegram notification sent", result.stderr + result.stdout)
-        self.assertIn("Notification test passed", result.stderr + result.stdout)
-        self.assertEqual(leftovers, ())
+    def test_each_required_setting_is_checked_before_delivery(self) -> None:
+        for key in ("SMTP_TO", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+            for value in ("", None):
+                with self.subTest(missing=key, unset=value is None):
+                    output = self.run_notify_test(2, **{key: value})
+                    self.assertIn(key, output)
+                    self.assertIn("not configured" if key == "SMTP_TO" else "must be set together", output)
 
-    def test_notify_test_fails_when_either_channel_is_not_configured(self) -> None:
-        result, mail_args, curl_args, leftovers = run_notify_test(
-            smtp_to="", telegram_token="", telegram_chat_id=""
-        )
-
-        self.assertEqual(result.returncode, 2, result.stderr + result.stdout)
-        self.assertEqual(mail_args, ())
-        self.assertEqual(curl_args, "")
-        self.assertIn("SMTP_TO is not configured", result.stderr + result.stdout)
-        self.assertIn("must both be configured", result.stderr + result.stdout)
-        self.assertEqual(leftovers, ())
+    def test_missing_channels_are_reported_together(self) -> None:
+        for mail_to in (SMTP_TO, ""):
+            with self.subTest(mail_configured=bool(mail_to)):
+                output = self.run_notify_test(2, SMTP_TO=mail_to, TELEGRAM_BOT_TOKEN="", TELEGRAM_CHAT_ID="")
+                self.assertEqual("SMTP_TO is not configured" in output, not mail_to)
+                self.assertIn("must both be configured", output)
 
     def test_malformed_telegram_credentials_fail_before_delivery(self) -> None:
-        for token, chat_id in (("123456:", "@valid_channel"), ("123456:token", "@invalid-id")):
-            with self.subTest(token=token, chat_id=chat_id):
-                result, mail_args, curl_args, leftovers = run_notify_test(
-                    telegram_token=token, telegram_chat_id=chat_id
-                )
-                output = result.stderr + result.stdout
-                self.assertEqual(result.returncode, 2, output)
-                self.assertEqual(mail_args, ())
-                self.assertEqual(curl_args, "")
-                self.assertIn("invalid format", output)
-                self.assertEqual(leftovers, ())
+        for key, value in (("TELEGRAM_BOT_TOKEN", "123456:"), ("TELEGRAM_CHAT_ID", "@invalid-id")):
+            with self.subTest(invalid=key):
+                self.assertIn(f"{key} has an invalid format", self.run_notify_test(2, **{key: value}))
 
     def test_mail_failure_fails_the_command_and_redacts_secrets(self) -> None:
-        result, mail_args, curl_args, leftovers = run_notify_test(
-            mail_exit=47,
-            mail_stderr=f"relay rejected {SMTP_PASSWORD} for {SMTP_TO}\n",
-        )
-        output = result.stderr + result.stdout
+        for code in (47, 124):
+            with self.subTest(exit_code=code):
+                output = self.run_notify_test(
+                    1, MAIL_EXIT=str(code), MAIL_STDERR=f"relay rejected {SMTP_PASSWORD} for {SMTP_TO}\n",
+                )
+                self.assertIn(f"Alert email failed (exit {code})", output)
+                self.assertNotIn("Alert email sent", output)
+                self.assertIn("Telegram notification sent", output)
 
-        self.assertEqual(result.returncode, 1, output)
-        self.assertIn("Alert email failed (exit 47)", output)
-        self.assertIn("Telegram notification sent", output)
-        self.assertIn("Notification test failed", output)
-        self.assertTrue(
-            any("Notification test" in argument for argument in mail_args), mail_args
+    def assert_telegram_failure(self, reason: str, **settings: str) -> None:
+        output = self.run_notify_test(1, **settings)
+        self.assertIn("Alert email sent", output)
+        self.assertIn(f"Telegram notification failed ({reason})", output)
+        self.assertNotIn("Telegram notification sent", output)
+
+    def test_curl_failure_overrides_a_success_response(self) -> None:
+        self.assert_telegram_failure("curl exit 28", CURL_EXIT="28")
+
+    def test_connection_failure_preserves_curl_exit_and_redacts_diagnostics(self) -> None:
+        self.assert_telegram_failure(
+            "curl exit 7", CURL_EXIT="7", CURL_STATUS="000", CURL_BODY=f"failed to send to {TELEGRAM_TOKEN}",
         )
-        self.assertIn("https://api.telegram.org/", curl_args)
-        self.assertNotIn(SMTP_PASSWORD, output)
-        self.assertNotIn(SMTP_TO, output)
-        self.assertEqual(leftovers, ())
+
+    def test_missing_http_response_fails(self) -> None:
+        self.assert_telegram_failure("no HTTP response", CURL_STATUS="000")
 
     def test_telegram_rejection_fails_the_command_and_redacts_secrets(self) -> None:
-        result, mail_args, curl_args, leftovers = run_notify_test(
-            curl_status="500",
-            curl_body=(
-                f'{{"ok":false,"description":"rejected {TELEGRAM_TOKEN} '
-                f'for {TELEGRAM_CHAT_ID}"}}'
-            ),
-        )
-        output = result.stderr + result.stdout
+        body = f'{{"ok":false,"description":"rejected {TELEGRAM_TOKEN} for {TELEGRAM_CHAT_ID}"}}'
+        self.assert_telegram_failure("HTTP 500", CURL_STATUS="500", CURL_BODY=body)
+        self.assert_telegram_failure("HTTP 500", CURL_STATUS="500")
 
-        self.assertEqual(result.returncode, 1, output)
-        self.assertIn("Alert email sent", output)
-        self.assertIn("Telegram notification failed (HTTP 500)", output)
-        self.assertIn("Notification test failed", output)
-        self.assertTrue(
-            any("Notification test" in argument for argument in mail_args), mail_args
-        )
-        self.assertIn(TELEGRAM_TOKEN, curl_args)
-        self.assertNotIn(TELEGRAM_TOKEN, output)
-        self.assertNotIn(TELEGRAM_CHAT_ID, output)
-        self.assertEqual(leftovers, ())
-
-    def test_nested_telegram_success_is_not_top_level_success(self) -> None:
-        result, _, _, leftovers = run_notify_test(
-            curl_status="200",
-            curl_body='{"ok":false,"result":{"ok":true}}',
-        )
-        output = result.stderr + result.stdout
-
-        self.assertEqual(result.returncode, 1, output)
-        self.assertIn("Telegram notification failed (HTTP 200)", output)
-        self.assertNotIn("Telegram notification sent", output)
-        self.assertEqual(leftovers, ())
+    def test_only_one_top_level_boolean_can_confirm_delivery(self) -> None:
+        for body in ('{"ok":false,"result":{"ok":true}}', '{"ok":true,', '{"ok":true,"ok":false}',
+                     '{"ok":1}', '{"ok":"true"}', '{"ok":true} extra', ''):
+            with self.subTest(body=body):
+                self.assert_telegram_failure("HTTP 200", CURL_BODY=body)
 
 
 class SmtpSinkBindingTest(unittest.TestCase):
     def test_the_test_sink_binds_to_loopback_by_default(self) -> None:
-        args = smtp_sink.parse_args(
-            [
-                "--cert",
-                "cert.pem",
-                "--key",
-                "key.pem",
-                "--out",
-                "message.txt",
-                "--ready",
-                "port.txt",
-            ]
-        )
+        args = smtp_sink.parse_args([
+            "--cert", "cert.pem", "--key", "key.pem", "--out", "message.txt", "--ready", "port.txt",
+        ])
+        self.assertEqual(args.bind, "127.0.0.1")
+        self.assertEqual(smtp_sink.create_tls_context().minimum_version, ssl.TLSVersion.TLSv1_2)
 
-        context = smtp_sink.create_tls_context()
-        self.assertEqual((args.bind, context.minimum_version), ("127.0.0.1", smtp_sink.ssl.TLSVersion.TLSv1_2))
+    def test_only_the_first_valid_message_over_starttls_is_saved(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            cert, key, output = root / "cert.pem", root / "key.pem", root / "message"
+            subprocess.run([
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                "-keyout", key, "-out", cert, "-subj", "/CN=localhost",
+                "-addext", "subjectAltName=IP:127.0.0.1",
+            ], capture_output=True, check=True, timeout=10)
+            server_tls = smtp_sink.create_tls_context()
+            server_tls.load_cert_chain(cert, key)
+            client_tls = ssl.create_default_context(cafile=cert)
+            with socket.create_server(("127.0.0.1", 0)) as server, ThreadPoolExecutor(1) as pool:
+                server.settimeout(5)
+                delivery = pool.submit(smtp_sink.serve, server, server_tls, output)
+                host, port = server.getsockname()
+                with smtplib.SMTP(host, port, local_hostname="localhost", timeout=5) as client:
+                    self.check_delivery(client, client_tls, output)
+                delivery.result(timeout=5)
+            self.assertEqual(output.read_text(encoding="utf-8"), "To: ops@example.com\nSubject: alert\n\n.first\n")
+
+    def check_delivery(self, client: smtplib.SMTP, context: ssl.SSLContext, output: Path) -> None:
+        client.ehlo()
+        self.assertTrue(client.has_extn("starttls"))
+        self.assertFalse(client.has_extn("auth"))
+        for command in ("AUTH PLAIN", "MAIL FROM:<from@example.com>", "RCPT TO:<ops@example.com>", "DATA"):
+            self.assertEqual(client.docmd(command)[0], 530)
+        self.assertFalse(output.exists())
+        client.starttls(context=context)
+        client.ehlo()
+        self.assertFalse(client.has_extn("starttls"))
+        self.assertTrue(client.has_extn("auth"))
+        self.assertEqual(client.docmd("STARTTLS")[0], 503)
+        self.assertEqual(client.docmd("DATA")[0], 503)
+        client.login("user", "test")
+        message = "To: ops@example.com\r\nSubject: alert\r\n\r\n.first"
+        for invalid in (
+            "missing headers",
+            message.replace("ops@", "other@"),
+            message.replace("alert", ""),
+            message.replace("alert", "alert\r\nSubject: second"),
+            message.replace(".first", ""),
+        ):
+            with self.assertRaises(smtplib.SMTPDataError) as error:
+                client.sendmail("from@example.com", "ops@example.com", invalid)
+            self.assertEqual(error.exception.smtp_code, 554)
+            self.assertFalse(output.exists())
+        client.sendmail("from@example.com", "ops@example.com", message)
+        with self.assertRaises(smtplib.SMTPSenderRefused):
+            client.sendmail("from@example.com", "ops@example.com", message.replace("first", "second"))
 
     def test_message_terminator_and_exact_limits_are_accepted(self) -> None:
         self.assertEqual(smtp_sink.read_message(io.BytesIO(b".\r\n")), "")

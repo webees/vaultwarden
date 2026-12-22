@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
 from dataclasses import dataclass, replace
 import ipaddress
 import json
@@ -21,14 +22,31 @@ import sys
 import tempfile
 import time
 import tracemalloc
-from urllib.error import URLError
-from urllib.request import urlopen
 
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts" / "ci"))
 
 import cloudflare_ranges  # noqa: E402
+
+DEFAULT_SAMPLES = 7
+FIXTURE_ROWS = 4096
+ROW_PAYLOAD = bytes(range(256)) * 8
+LOG_KIB = 600
+CIDR_FILE = ROOT / "config/cloudflare_ips.caddy"
+
+
+def finite_number(value: object) -> bool:
+    # Avoid float conversion of arbitrarily large integers from JSON.
+    return type(value) in (int, float) and -sys.float_info.max <= value <= sys.float_info.max
+
+
+def positive(value: object) -> bool:
+    return finite_number(value) and value > 0
+
+
+def valid_bytes(value: object) -> bool:
+    return type(value) is int and 0 < value <= sys.maxsize
 
 
 @dataclass(frozen=True)
@@ -41,13 +59,19 @@ class Result:
     peak_budget_bytes: int
     budget_ms: float
     baseline_delta_percent: float | None
+    memory_source: str = "tracemalloc"
 
     @property
     def passed(self) -> bool:
         return (
-            self.median_ms <= self.budget_ms
+            positive(self.budget_ms)
+            and positive(self.median_ms)
+            and positive(self.p95_ms)
+            and self.median_ms <= self.budget_ms
+            and self.median_ms <= self.p95_ms
             and self.p95_ms <= self.budget_ms * 1.5
-            and self.peak_bytes > 0
+            and valid_bytes(self.peak_bytes)
+            and valid_bytes(self.peak_budget_bytes)
             and self.peak_bytes <= self.peak_budget_bytes
             and self.baseline_within_tolerance
         )
@@ -55,7 +79,12 @@ class Result:
     @property
     def baseline_within_tolerance(self) -> bool:
         if self.baseline_median_ms is None:
-            return True
+            return self.baseline_delta_percent is None
+        if not positive(self.baseline_median_ms) or not positive(self.median_ms):
+            return False
+        delta = self.baseline_delta_percent
+        if delta is not None and not finite_number(delta):
+            return False
         tolerance_ms = max(2.0, self.baseline_median_ms * 0.10)
         return self.median_ms <= self.baseline_median_ms + tolerance_ms
 
@@ -67,24 +96,38 @@ class Sample:
 
 
 def p95(values: list[float]) -> float:
+    if not values or not all(map(positive, values)):
+        raise ValueError("timings must be finite and positive")
     ordered = sorted(values)
-    return ordered[max(0, math.ceil(len(ordered) * 0.95) - 1)]
+    return ordered[math.ceil(len(ordered) * 0.95) - 1]
 
 
-def measure(operation, samples: int) -> list[Sample]:
+def measure(operation, samples: int, *, cleanup=lambda: None) -> list[Sample]:
+    if type(samples) is not int or samples < 1:
+        raise ValueError("expected a positive integer sample count")
+    if tracemalloc.is_tracing():
+        raise RuntimeError("disable allocation tracing before timing benchmarks")
     for _ in range(2):
         operation()
-    tracemalloc.start()
-    try:
-        measured = []
-        for _ in range(max(5, samples)):
-            tracemalloc.reset_peak()
-            started = time.perf_counter_ns()
+        cleanup()
+    timings = []
+    for _ in range(max(5, samples)):
+        started = time.perf_counter_ns()
+        operation()
+        timings.append((time.perf_counter_ns() - started) / 1_000_000)
+        cleanup()
+
+    # Repeat separately so allocation tracing and earlier samples never enter the timings.
+    measured = []
+    for elapsed in timings:
+        tracemalloc.start()
+        try:
             operation()
-            elapsed = (time.perf_counter_ns() - started) / 1_000_000
-            measured.append(Sample(elapsed, tracemalloc.get_traced_memory()[1]))
-    finally:
-        tracemalloc.stop()
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        measured.append(Sample(elapsed, peak))
+        cleanup()
     return measured
 
 
@@ -94,42 +137,64 @@ def summarize(
     budget_ms: float,
     peak_budget_bytes: int,
     baseline_median_ms: float | None = None,
+    memory_source: str = "tracemalloc",
 ) -> Result:
-    median = statistics.median(item.elapsed_ms for item in measured)
-    delta = (
-        (median - baseline_median_ms) / baseline_median_ms * 100
-        if baseline_median_ms is not None
-        else None
-    )
-    return Result(
+    if any(not valid_bytes(item.peak_bytes) for item in measured):
+        raise ValueError("missing or invalid memory value")
+    timings = [item.elapsed_ms for item in measured]
+    percentile = p95(timings)
+    result = Result(
         name=name,
-        baseline_median_ms=baseline_median_ms,
-        median_ms=median,
-        p95_ms=p95([item.elapsed_ms for item in measured]),
+        baseline_median_ms=None,
+        baseline_delta_percent=None,
+        median_ms=statistics.median(timings),
+        p95_ms=percentile,
+        budget_ms=budget_ms,
         peak_bytes=max(item.peak_bytes for item in measured),
         peak_budget_bytes=peak_budget_bytes,
-        budget_ms=budget_ms,
-        baseline_delta_percent=delta,
+        memory_source=memory_source,
     )
+    return result if baseline_median_ms is None else apply_baseline(result, {name: baseline_median_ms})
 
 
-def load_baseline(path: Path) -> dict[str, float]:
-    document = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(document, dict):
-        raise ValueError("baseline must be a JSON object")
-    baseline: dict[str, float] = {}
-    for name, value in document.items():
-        if not isinstance(name, str) or not isinstance(value, (int, float)) or value <= 0:
-            raise ValueError("baseline entries must be positive numbers keyed by scenario name")
-        baseline[name] = float(value)
-    return baseline
+def baseline_metadata(samples: int) -> dict[str, str | int | None]:
+    return {
+        "script_version": 2, "python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
+        "machine": platform.machine(), "system": platform.system(), "cpu_count": os.cpu_count(),
+        "samples": samples, "fixture_rows": FIXTURE_ROWS, "payload_bytes": len(ROW_PAYLOAD),
+        "log_kib": LOG_KIB, "cidr_bytes": CIDR_FILE.stat().st_size,
+    }
+
+
+def load_baseline(path: Path, samples: int = DEFAULT_SAMPLES) -> dict[str, float]:
+    def entries(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs) or any(not key.strip() for key in fields):
+            raise ValueError("baseline keys must be unique and nonempty")
+        return fields
+
+    document = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=entries)
+    if not isinstance(document, dict) or document.keys() != {"metadata", "medians_ms"}:
+        raise ValueError("legacy or invalid baseline, regenerate with --write-baseline")
+    metadata = document["metadata"]
+    expected = baseline_metadata(samples)
+    if metadata != expected or any(type(metadata[key]) is not type(value) for key, value in expected.items()):
+        raise ValueError("baseline metadata mismatch, use the same host, script, samples and fixtures")
+    medians = document["medians_ms"]
+    if not isinstance(medians, dict) or not medians or not all(map(positive, medians.values())):
+        raise ValueError("baseline requires finite positive medians")
+    return {name: float(value) for name, value in medians.items()}
 
 
 def apply_baseline(result: Result, baseline: dict[str, float]) -> Result:
-    reference = baseline.get(result.name)
-    if reference is None:
+    if result.name not in baseline:
         raise ValueError(f"baseline is missing scenario: {result.name}")
+    reference = baseline[result.name]
+    if not positive(reference) or not positive(result.median_ms):
+        raise ValueError("baseline and median must be finite positive numbers")
     delta = (result.median_ms - reference) / reference * 100
+    if not math.isfinite(delta):
+        raise ValueError("baseline delta must be finite")
     return replace(result, baseline_median_ms=reference, baseline_delta_percent=delta)
 
 
@@ -142,15 +207,13 @@ def require_temporary_path(path: Path) -> Path:
 
 
 def temporary_root() -> tempfile.TemporaryDirectory[str]:
-    return tempfile.TemporaryDirectory(
-        prefix="vaultwarden-audit-", dir=os.environ.get("TMPDIR", "/tmp")
-    )
+    return tempfile.TemporaryDirectory(prefix="vaultwarden-audit-", dir=os.environ.get("TMPDIR", "/tmp"))
 
 
 def cloudflare_ranges_from_config() -> tuple[str, str]:
     values = [
         line.split(maxsplit=1)[1]
-        for line in (ROOT / "config/cloudflare_ips.caddy").read_text(encoding="utf-8").splitlines()
+        for line in CIDR_FILE.read_text(encoding="utf-8").splitlines()
         if line.startswith("client_ip ")
     ]
     ipv4 = [value for value in values if ipaddress.ip_network(value).version == 4]
@@ -175,19 +238,14 @@ def benchmark_cidr(samples: int) -> Result:
 
 
 def build_database(path: Path) -> None:
-    connection = sqlite3.connect(path)
-    try:
+    with closing(sqlite3.connect(path)) as connection:
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("CREATE TABLE audit(id INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
-        payload = bytes(range(256)) * 8
-        connection.executemany(
-            "INSERT INTO audit(payload) VALUES (?)", ((payload,) for _ in range(4096))
-        )
+        rows = ((ROW_PAYLOAD,) for _ in range(FIXTURE_ROWS))
+        connection.executemany("INSERT INTO audit(payload) VALUES (?)", rows)
         connection.commit()
         connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         connection.execute("PRAGMA journal_mode=DELETE")
-    finally:
-        connection.close()
 
 
 def benchmark_sqlite(samples: int) -> Result:
@@ -198,20 +256,17 @@ def benchmark_sqlite(samples: int) -> Result:
         build_database(source)
 
         def run() -> None:
-            backup.unlink(missing_ok=True)
-            source_connection = sqlite3.connect(source)
-            target_connection = sqlite3.connect(backup)
-            try:
+            with (
+                closing(sqlite3.connect(source)) as source_connection,
+                closing(sqlite3.connect(backup)) as target_connection,
+            ):
                 source_connection.backup(target_connection)
                 integrity = target_connection.execute("PRAGMA integrity_check").fetchone()
                 rows = target_connection.execute("SELECT count(*) FROM audit").fetchone()
-            finally:
-                target_connection.close()
-                source_connection.close()
-            if integrity != ("ok",) or rows != (4096,):
+            if integrity != ("ok",) or rows != (FIXTURE_ROWS,):
                 raise AssertionError("SQLite backup or integrity check is incomplete")
 
-        measured = measure(run, samples)
+        measured = measure(run, samples, cleanup=backup.unlink)
     return summarize("SQLite backup + integrity", measured, 1500.0, 64 * 1024**2)
 
 
@@ -223,186 +278,119 @@ def benchmark_isolated_restore(samples: int) -> Result:
         build_database(source)
 
         def run() -> None:
-            shutil.rmtree(restore_root, ignore_errors=True)
             restore_root.mkdir()
             restored = restore_root / "db.sqlite3"
             shutil.copyfile(source, restored)
-            connection = sqlite3.connect(f"file:{restored}?mode=ro", uri=True)
-            try:
+            with closing(sqlite3.connect(f"file:{restored}?mode=ro", uri=True)) as connection:
                 integrity = connection.execute("PRAGMA integrity_check").fetchone()
-                tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            finally:
-                connection.close()
-            if integrity != ("ok",) or "audit" not in tables or source == restored:
+                rows = connection.execute("SELECT count(*) FROM audit").fetchone()
+            if integrity != ("ok",) or rows != (FIXTURE_ROWS,) or source.samefile(restored):
                 raise AssertionError("isolated restore did not produce an independent database")
 
-        measured = measure(run, samples)
+        measured = measure(run, samples, cleanup=lambda: shutil.rmtree(restore_root))
     return summarize("Isolated restore plan", measured, 1000.0, 64 * 1024**2)
 
 
-def docker(*args: str, timeout: float = 30, check: bool = True) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(
-        ["docker", *args], capture_output=True, text=True, timeout=timeout, check=False
-    )
+def docker(*args: str, timeout: float = 30, check: bool = True) -> str:
+    try:
+        result = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"docker {args[0]} exceeded {timeout}s") from None
     if check and result.returncode:
-        raise RuntimeError(result.stderr.strip() or f"docker {' '.join(args)} failed")
-    return result
-
-
-MEMORY = re.compile(r"([0-9.]+)\s*(B|KiB|MiB|GiB)")
-
-
-class MemoryUnavailable(ValueError):
-    pass
+        raise RuntimeError(f"docker {args[0]} failed (exit {result.returncode})")
+    return result.stdout.strip()
 
 
 def parse_docker_memory(output: str) -> int:
-    match = MEMORY.search(output)
+    if not isinstance(output, str) or len(output.strip().splitlines()) != 1:
+        raise ValueError("expected a single Docker memory value")
+    usage = output.partition("/")[0].strip()
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)[ \t]*(B|KiB|MiB|GiB)", usage)
     if not match:
-        raise ValueError("docker stats did not return a memory value")
+        raise ValueError("missing or malformed Docker memory value")
     scale = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}
-    value = int(float(match.group(1)) * scale[match.group(2)])
-    if value <= 0:
-        raise MemoryUnavailable("docker stats returned a non-positive memory value")
-    return value
+    amount = float(match[1]) if "." in match[1] else int(match[1])
+    value = amount * scale[match[2]]
+    if not positive(value) or not valid_bytes(int(value)):
+        raise ValueError("out-of-range Docker memory value")
+    return int(value)
 
 
-def docker_memory_bytes(container: str) -> int:
-    result = docker("stats", "--no-stream", "--format", "{{.MemUsage}}", container, check=False)
-    if result.returncode:
-        raise RuntimeError(result.stderr.strip() or f"cannot read memory for {container}")
-    return parse_docker_memory(result.stdout)
+# The private cgroup records the entire container lifetime through this read, including setup.
+READ_PEAK = r"""
+file=/sys/fs/cgroup/memory.peak
+if [ ! -r "$file" ]; then
+    file=/sys/fs/cgroup/memory/memory.max_usage_in_bytes
+fi
+read -r peak < "$file"
+printf '%sB\n' "$peak"
+"""
 
 
-def run_to_exit(container: str, timeout: float = 60, peak: int = 0) -> tuple[int, str, int]:
-    if peak <= 0:
-        peak = docker_memory_bytes(container)
-    deadline = time.monotonic() + timeout
-    while True:
-        running = docker("inspect", "-f", "{{.State.Running}}", container, check=False)
-        if running.returncode or running.stdout.strip() != "true":
-            break
-        if time.monotonic() >= deadline:
-            logs = docker("logs", container, check=False)
-            docker("kill", container, check=False)
-            output = f"{logs.stdout}{logs.stderr}".strip()
-            raise AssertionError(f"container {container} exceeded {timeout:.0f}s: {output}")
+def container_samples(samples: int, run) -> list[Sample]:
+    measured = []
+    for _ in range(samples):
+        name = f"vaultwarden-audit-{secrets.token_hex(6)}"
+        options = (
+            "run", "--pull=never", "--network=none", "--cgroupns=private", "--memory=256m", "--name", name,
+        )
         try:
-            peak = max(peak, docker_memory_bytes(container))
-        except MemoryUnavailable:
-            pass
-        time.sleep(0.05)
-    status = int(docker("wait", container, timeout=30).stdout.strip())
-    logs = docker("logs", container, check=False)
-    return status, f"{logs.stdout}{logs.stderr}", peak
+            measured.append(run(name, options))
+        finally:
+            docker("rm", "-fv", name, check=sys.exc_info()[0] is None)
+    return measured
 
 
 def benchmark_readiness(image: str, samples: int) -> Result:
-    samples_out: list[Sample] = []
-    for _ in range(samples):
-        name = f"vaultwarden-audit-{secrets.token_hex(6)}"
+    probe = r"""
+until status=$(curl --noproxy '*' -s -o /dev/null -w '%{http_code}' --max-time 1 http://127.0.0.1:8080/alive) &&
+      [ "$status" = 200 ]; do
+    sleep 0.05
+done
+"""
+
+    def run(name, options):
         started = time.perf_counter_ns()
-        try:
-            docker(
-                "run", "--rm", "--detach", "--name", name, "--memory", "256m",
-                "--publish", "127.0.0.1::8080",
-                "--env", "CADDY_DOMAINS=example.com",
-                "--env", "DOMAIN=https://example.com",
-                "--env", "SIGNUPS_ALLOWED=false",
-                "--env", "I_REALLY_WANT_VOLATILE_STORAGE=true",
-                "--env", f"ADMIN_TOKEN={'A' * 64}", image,
-            )
-            mapping = docker("port", name, "8080/tcp").stdout.strip().splitlines()[0]
-            port = int(mapping.rsplit(":", 1)[1])
-            deadline = time.monotonic() + 15
-            peak = 0
-            while time.monotonic() < deadline:
-                peak = max(peak, docker_memory_bytes(name))
-                try:
-                    with urlopen(f"http://127.0.0.1:{port}/alive", timeout=1) as response:
-                        if response.status == 200:
-                            break
-                except (URLError, OSError):
-                    time.sleep(0.05)
-            else:
-                logs = docker("logs", name, check=False)
-                output = f"{logs.stdout}{logs.stderr}".strip()
-                raise AssertionError(
-                    f"container {name} did not become ready: {output}"
-                )
-            elapsed = (time.perf_counter_ns() - started) / 1_000_000
-            samples_out.append(Sample(elapsed, peak))
-        finally:
-            docker("rm", "-f", name, check=False)
-    return summarize(
-        "Container readiness",
-        samples_out,
-        10_000.0,
-        192 * 1024**2,
-    )
+        docker(
+            *options, "--detach",
+            "--env", "CADDY_DOMAINS=example.com",
+            "--env", "DOMAIN=https://example.com",
+            "--env", "SIGNUPS_ALLOWED=false",
+            "--env", "I_REALLY_WANT_VOLATILE_STORAGE=true",
+            "--env", f"ADMIN_TOKEN={'A' * 64}", image,
+        )
+        docker("exec", name, "sh", "-c", probe, timeout=15)
+        elapsed = (time.perf_counter_ns() - started) / 1_000_000
+        peak = docker("exec", name, "sh", "-ec", READ_PEAK)
+        return Sample(elapsed, parse_docker_memory(peak))
+
+    measured = container_samples(samples, run)
+    return summarize("Container readiness", measured, 10_000.0, 192 * 1024**2, memory_source="cgroup")
 
 
 def benchmark_log_trim(image: str, samples: int) -> Result:
-    script = r"""
-set -eu
+    script = rf"""
+log=/data/restic-logs/audit.log
 mkdir -p /data/restic-logs
+dd if=/dev/zero of="$log" bs=1024 count={LOG_KIB} 2>/dev/null
 chown -R vaultwarden:vaultwarden /data
-rm -f /tmp/audit-stop /tmp/audit-rss-peak
-touch /tmp/audit-ready
-while [ ! -e /tmp/audit-start ]; do sleep 0.01; done
-(
-    set +e
-    peak=0
-    while [ ! -e /tmp/audit-stop ]; do
-        rss=$(awk '/^VmRSS:/{sum += $2} END {print sum + 0}' /proc/[0-9]*/status 2>/dev/null)
-        rss=${rss:-0}
-        [ "$rss" -le "$peak" ] || peak=$rss
-        sleep 0.02
-    done
-    printf '%s\n' "$peak" > /tmp/audit-rss-peak
-) & monitor=$!
-dd if=/dev/zero of=/data/restic-logs/audit.log bs=1024 count=600 2>/dev/null
-chown vaultwarden:vaultwarden /data/restic-logs/audit.log
-RESTIC_LOG_MAX_BYTES=262144 RESTIC_LOG_DIR_MAX_BYTES=1048576 BACKUP_MAX_USAGE_PERCENT=100 /restic.sh check-disk >/dev/null
-size=$(wc -c < /data/restic-logs/audit.log)
-[ "$size" -le 262144 ]
-: > /tmp/audit-stop
-wait "$monitor"
-printf 'max_log_bytes=%s rss_peak_bytes=%s\n' "$size" "$(( $(cat /tmp/audit-rss-peak) * 1024 ))"
+export RESTIC_LOG_MAX_BYTES=262144 RESTIC_LOG_DIR_MAX_BYTES=1048576 BACKUP_MAX_USAGE_PERCENT=100
+export LC_ALL=C
+TIMEFORMAT=%3R
+exec 2>&1
+time /restic.sh check-disk >/dev/null 2>&1
+[ "$(wc -c < "$log")" -eq "$RESTIC_LOG_MAX_BYTES" ]
 """
-    samples_out: list[Sample] = []
-    for _ in range(samples):
-        name = f"vaultwarden-audit-{secrets.token_hex(6)}"
-        try:
-            docker(
-                "run", "--detach", "--name", name, "--memory", "256m",
-                image, "/bin/bash", "-c", script,
-            )
-            deadline = time.monotonic() + 10
-            while docker("exec", name, "test", "-e", "/tmp/audit-ready", check=False).returncode:
-                if time.monotonic() >= deadline:
-                    raise AssertionError("log trim benchmark did not become ready")
-                time.sleep(0.02)
-            peak = docker_memory_bytes(name)
-            started = time.perf_counter_ns()
-            docker("exec", name, "touch", "/tmp/audit-start")
-            status, output, measured_peak = run_to_exit(name, peak=peak)
-            if status != 0 or "max_log_bytes=" not in output:
-                raise AssertionError(f"log trim failed with status {status}: {output.strip()}")
-            rss_match = re.search(r"rss_peak_bytes=(\d+)", output)
-            if not rss_match:
-                raise AssertionError(f"log trim memory measurement is missing: {output.strip()}")
-            peak = max(measured_peak, int(rss_match.group(1)))
-            elapsed = (time.perf_counter_ns() - started) / 1_000_000
-            samples_out.append(Sample(elapsed, peak))
-        finally:
-            docker("rm", "-f", name, check=False)
-    return summarize(
-        "Log truncation",
-        samples_out,
-        3000.0,
-        192 * 1024**2,
-    )
+
+    def run(_name, options):
+        output = docker(*options, image, "/bin/bash", "-euc", script + READ_PEAK, timeout=60)
+        fields = output.splitlines()
+        if len(fields) != 2 or not re.fullmatch(r"[0-9]+\.[0-9]+", fields[0]):
+            raise ValueError("missing or malformed log trim measurements")
+        return Sample(float(fields[0]) * 1000, parse_docker_memory(fields[1]))
+
+    measured = container_samples(samples, run)
+    return summarize("Log truncation", measured, 3000.0, 192 * 1024**2, memory_source="cgroup")
 
 
 def print_result(result: Result) -> None:
@@ -412,7 +400,7 @@ def print_result(result: Result) -> None:
         f"{result.name}: baseline={baseline} "
         f"median={result.median_ms:.3f}ms p95={result.p95_ms:.3f}ms "
         f"delta={delta} peak={result.peak_bytes}/"
-        f"{result.peak_budget_bytes} "
+        f"{result.peak_budget_bytes} memory_source={result.memory_source} "
         f"budget={result.budget_ms:.0f}ms {'PASS' if result.passed else 'FAIL'}"
     )
 
@@ -420,7 +408,7 @@ def print_result(result: Result) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", help="Docker image built from this repository")
-    parser.add_argument("--samples", type=int, default=7)
+    parser.add_argument("--samples", type=int, default=DEFAULT_SAMPLES)
     baseline_group = parser.add_mutually_exclusive_group()
     baseline_group.add_argument("--baseline", type=Path, help="compare medians with a same-host JSON baseline")
     baseline_group.add_argument("--write-baseline", type=Path, help="write measured medians for a later comparison")
@@ -428,10 +416,11 @@ def main() -> int:
     if args.samples < 5:
         parser.error("--samples must be at least 5")
     try:
-        if args.baseline:
-            args.baseline = require_temporary_path(args.baseline)
+        baseline = load_baseline(require_temporary_path(args.baseline), args.samples) if args.baseline else None
         if args.write_baseline:
             args.write_baseline = require_temporary_path(args.write_baseline)
+    except OSError:
+        parser.error("cannot read baseline")
     except ValueError as error:
         parser.error(str(error))
     if not shutil.which("docker"):
@@ -445,16 +434,27 @@ def main() -> int:
         benchmark_readiness(args.image, args.samples),
         benchmark_log_trim(args.image, args.samples),
     ]
-    if args.baseline:
-        baseline = load_baseline(args.baseline)
+    if baseline is not None:
         results = [apply_baseline(result, baseline) for result in results]
-    if args.write_baseline:
-        payload = {result.name: result.median_ms for result in results}
-        args.write_baseline.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     for result in results:
         print_result(result)
-    return 0 if all(result.passed for result in results) else 1
+    if not all(result.passed for result in results):
+        return 1
+    if args.write_baseline:
+        medians = {result.name: result.median_ms for result in results}
+        payload = {"metadata": baseline_metadata(args.samples), "medians_ms": medians}
+        data = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
+        with tempfile.TemporaryDirectory(dir=args.write_baseline.parent) as temporary:
+            staged = Path(temporary) / "medians.json"
+            staged.write_text(data + "\n", encoding="utf-8")
+            staged.replace(args.write_baseline)
+    return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (RuntimeError, ValueError, AssertionError) as error:
+        sys.exit(f"benchmark failed: {error}")
+    except (OSError, sqlite3.Error) as error:
+        sys.exit(f"benchmark failed: {type(error).__name__}")
