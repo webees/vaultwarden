@@ -855,7 +855,7 @@ def check_client_ip(container: str) -> None:
 
 
 def check_admin_access_boundary(container: str) -> None:
-    """The origin must not serve /admin around Cloudflare Access."""
+    """Only Cloudflare Access traffic with the expected header reaches /admin."""
     direct = probe_code(container, "-H", "Host: example.com", "http://127.0.0.1:8080/admin")
     forged = probe_code(
         container,
@@ -888,9 +888,9 @@ def check_admin_access_boundary(container: str) -> None:
         "http://127.0.0.1:8080/admin",
     )
     ordinary = probe_code(container, "-H", "Host: example.com", "http://127.0.0.1:8080/api/config")
-    # The pinned Vaultwarden build renders the admin entry point with a 200 even
-    # when no token is configured. Accepting any non-403 status would also pass a
-    # 502, so require the exact upstream response after Caddy's Access gate.
+    # The main stack configures an admin token like production, so the authorized
+    # probe must render the admin entry with an exact 200. Accepting any non-403
+    # status would also pass a proxy 502.
     if direct == forged == no_jwt == "403" and via_cloudflare == "200" and ordinary == "200":
         suite.ok("admin requires both a Cloudflare source and an Access assertion; ordinary paths stay open")
         return
@@ -1954,7 +1954,7 @@ def main() -> int:
     container = start_stack(
         image,
         f"smoke-{os.getpid()}",
-        {"SUPERVISE_RESTART_DELAY": "0.1"},
+        {"SUPERVISE_RESTART_DELAY": "0.1", "ADMIN_TOKEN": "A" * 64},
     )
     if not wait_for_alive(container):
         print("/alive never came up", file=sys.stderr)
