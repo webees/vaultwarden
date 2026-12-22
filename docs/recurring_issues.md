@@ -177,6 +177,18 @@ Authority: `.github/workflows/dependency_updates.yml:dependabot_automerge` and `
 
 Regression gate: `tests/test_action_pin_update.py:ActionPinUpdateTest` must accept a valid same-Action pin update and reject non-pin edits, path expansion, identity changes, incomplete pairs, and cross-hunk moves before auto-merge is armed.
 
+### Public Repository Event Policy
+
+History: GitHub's default policy blocks `pull_request_target` in public repositories. Runs `47903544933`, `47904080050`, `47905545635`, and `51019125412` failed at startup without any jobs. The privileged job checks out only the trusted default branch and treats PR file metadata as data.
+
+Final decision: keep `pull_request_target` confined to `dependency_updates.yml` and allow only that workflow's events (`pull_request_target`, `schedule`, `workflow_dispatch`, `workflow_run`) through a repository Actions event policy. Never check out or execute PR code in this path, and never widen the policy to all workflows.
+
+Authority: repository Actions policy scoped to `.github/workflows/dependency_updates.yml` and `.github/workflows/dependency_updates.yml:dependabot_automerge`.
+
+Mutation control: adding `pull_request_target` to any other workflow fails `ActionPinUpdateTest`; removing the repository policy reproduces the zero-job startup failure.
+
+Regression gate: a normal pull request must produce a completed non-failure run with all jobs skipped, while a same-Action Dependabot pin update must still be validated from the trusted base revision before auto-merge is armed.
+
 ### Scheduled Automation Convergence
 
 History: weekly rebuilds could deploy an unchanged image after build-cache reuse, and automated dependency branches had no age bound. The dependency watchdog was later coupled to the nightly cleanup cron: across 44 successful dependency schedules, all 43 observed intervals exceeded 2.5 hours (minimum 2.75h, median 5.88h, maximum 15.23h). A later simplification could also treat a watchdog-only workflow success as proof that cleanup ran.
