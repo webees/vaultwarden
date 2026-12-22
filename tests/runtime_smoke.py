@@ -591,9 +591,10 @@ expect_failure /restic.sh restore-test --help
 [ ! -e /tmp/restic-args ]
 
 # A broken isolation guard must be observable even though the stub writes nothing.
-sed 's|target="$RESTORE_TMP_DIR"|target=/data|' /restic.sh >/tmp/restic-live-target.sh
+sed 's|restore --target "$RESTORE_TMP_DIR"|restore --target /data|' /restic.sh >/tmp/restic-live-target.sh
+grep -Fq 'restic restore --target /data --' /tmp/restic-live-target.sh
 chmod +x /tmp/restic-live-target.sh
-expect_failure bash /tmp/restic-live-target.sh restore-test 01234567
+expect_failure /tmp/restic-live-target.sh restore-test 01234567
 grep -Fxq "restore --target /data -- $id" /tmp/restic-args
 """
     expect_shell(image, script, "snapshot selection and space checks", "invalid snapshot or drill target")
