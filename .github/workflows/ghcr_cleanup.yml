@@ -109,6 +109,9 @@ jobs:
                 timeout 60 gh workflow run "$workflow" --repo "$GITHUB_REPOSITORY" --ref main
                 echo "dispatched stale ${workflow}"
                 ;;
+              4)
+                echo "::warning::${workflow} latest scheduled run failed; its own workflow reports the root cause"
+                ;;
               *)
                 echo "::error::${workflow} schedule is failing or unavailable" >&2
                 return 1

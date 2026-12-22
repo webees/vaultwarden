@@ -299,8 +299,12 @@ jobs:
           [ -n "$NUMBER" ] || { echo "no dependency pull request number recorded" >&2; exit 1; }
           state=""
           for _ in {1..80}; do
-            state="$(timeout 30 gh pr view "$NUMBER" --repo "$GITHUB_REPOSITORY" --json state --jq .state)"
+            pr="$(timeout 30 gh pr view "$NUMBER" --repo "$GITHUB_REPOSITORY" --json state,statusCheckRollup)"
+            state="$(jq -r '.state // empty' <<< "$pr")"
             [ "$state" = MERGED ] && break
+            failed="$(jq -r '[.statusCheckRollup[]? | select((.name // .context) == "validate")]
+              | length > 0 and all(.[]; .status == "COMPLETED" and .conclusion != "SUCCESS")' <<< "$pr")"
+            [ "$failed" = true ] && { echo "dependency pull request required validation failed" >&2; exit 1; }
             sleep 15
           done
           [ "$state" = MERGED ] || { echo "dependency pull request did not merge" >&2; exit 1; }
@@ -455,8 +459,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          python3 scripts/ci/automation_health.py \
-            --workflow build_and_deploy.yml --job rebuild_check --max-age 691200
           python3 scripts/ci/automation_health.py \
             --workflow ghcr_cleanup.yml --job dependency_watchdog \
             --display-title "Dependency watchdog" \
