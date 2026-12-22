@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from contextlib import closing
+from dataclasses import replace
 import io
 import json
 import os
@@ -15,11 +17,12 @@ import subprocess
 import tempfile
 import textwrap
 import time
+import tracemalloc
 import unittest
 from unittest import mock
 
-from tests import runtime_smoke
-from tests.performance import Result, apply_baseline, build_database, parse_docker_memory, require_temporary_path
+from tests import performance, runtime_smoke
+from tests.test_fly_operation import IMAGE, RELEASE, STATUS
 from tests.test_recurring_gate import assert_recurrence_contract, scan_for_sensitive_data
 
 
@@ -92,6 +95,7 @@ def workflow_step_script(workflow: str, name: str) -> str:
 class DependencyResolverTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
         self.repo = Path(self.temp.name)
         (self.repo / "scripts" / "ci").mkdir(parents=True)
         shutil.copy2(ROOT / "scripts/ci/dependencies.sh", self.repo / "scripts/ci/dependencies.sh")
@@ -110,12 +114,6 @@ class DependencyResolverTest(unittest.TestCase):
         self.output = self.repo / "output"
         self.env["GITHUB_OUTPUT"] = str(self.output)
         self.output.write_text("", encoding="utf-8")
-        self._git("init", "-q")
-        self._git("add", ".")
-        self._git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")
-
-    def tearDown(self) -> None:
-        self.temp.cleanup()
 
     def _git(self, *args: str) -> None:
         result = run("git", *args, cwd=self.repo)
@@ -128,6 +126,8 @@ class DependencyResolverTest(unittest.TestCase):
         return result
 
     def test_compare_apply_and_rejection_are_atomic(self) -> None:
+        self._git("init", "-q")
+        self._git("add", ".")
         result = self._deps("compare", "VAULTWARDEN_VERSION=1.0.0", "SUPERCRONIC_VERSION=v2.0.0", check=True)
         self.assertIn("ok   VAULTWARDEN_VERSION", result.stdout)
         self.assertIn("diff SUPERCRONIC_VERSION: v1.0.0 -> v2.0.0", result.stdout)
@@ -149,11 +149,9 @@ class DependencyResolverTest(unittest.TestCase):
         self._deps("apply", "SUPERCRONIC_VERSION=v2.0.0", check=True)
         self.assertIn("ARG SUPERCRONIC_VERSION=v2.0.0", (self.repo / "Dockerfile").read_text())
         self.output.write_text("", encoding="utf-8")
-        self._git("add", "Dockerfile")
-        self._git("add", "output")
-        self._git("-c", "user.name=test", "-c", "user.email=test@example.invalid", "commit", "-qm", "pin")
+        self._git("add", "Dockerfile", "output")
         self._deps("apply", "SUPERCRONIC_VERSION=v2.0.0", check=True)
-        self.assertEqual(run("git", "diff", "--quiet", cwd=self.repo).returncode, 0)
+        self._git("diff", "--quiet")
 
     def test_base_selects_highest_semver_and_uses_its_digest(self) -> None:
         page = json.dumps({"results": [{"name": "1.9.0-alpine"}, {"name": "latest"}, {"name": "1.10.0-alpine"}], "next": None})
@@ -186,25 +184,34 @@ else:
         self.assertEqual(self.output.read_text(encoding="utf-8"), "")
 
     def test_tools_choose_latest_stable_release_and_hashes_both_architectures(self) -> None:
-        releases = [
-            {"tag_name": "v2.0.0", "prerelease": False, "draft": False, "assets": [
-                {"name": f"supercronic-linux-{arch}", "browser_download_url": f"https://github.com/aptible/supercronic/releases/download/v2.0.0/supercronic-linux-{arch}"}
-                for arch in ("amd64", "arm64")]},
-            {"tag_name": "v1.9.0", "prerelease": False, "draft": False, "assets": []},
-            {"tag_name": "v3.0.0", "prerelease": True, "draft": False, "assets": []},
-            {"tag_name": "v4.0.0", "assets": []},
+        tag = "v2.0.0"
+        assets = [
+            {"name": f"supercronic-linux-{arch}", "digest": "sha256:" + char * 64,
+             "browser_download_url": f"https://github.com/aptible/supercronic/releases/download/{tag}/supercronic-linux-{arch}"}
+            for arch, char in (("amd64", "a"), ("arm64", "b"))
         ]
-        timeout_log = self.repo / "timeout-args"
-        write_executable(self.bin / "timeout", f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{timeout_log}'\nshift 3\nexec \"$@\"\n")
-        write_executable(self.bin / "gh", "#!/bin/sh\nprintf '%s\\n' \"$FAKE_RELEASES\"\n")
-        write_executable(self.bin / "curl", "#!/bin/sh\nprintf 'payload'\n")
-        self.env["FAKE_RELEASES"] = json.dumps(releases)
-        result = self._deps("tools", check=True)
-        output = self.output.read_text(encoding="utf-8")
-        self.assertRegex(timeout_log.read_text(encoding="utf-8"), r"^-k 2 30 gh api https://api\.github\.com/")
-        self.assertIn("supercronic_version=v2.0.0", output)
-        self.assertIn("supercronic_sha_amd64=", output)
-        self.assertIn("supercronic_sha_arm64=", output)
+        log = self.repo / "timeout-args"
+        write_executable(self.bin / "timeout", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\nshift 3\nexec "$@"\n')
+        write_executable(self.bin / "gh", '#!/bin/sh\nprintf "%s\\n" "$FAKE_RELEASES"\n')
+        write_executable(self.bin / "curl", "#!/bin/sh\nexit 18\n")
+        def resolve(rows):
+            releases = [
+                {"tag_name": tag, "prerelease": False, "draft": False, "assets": rows},
+                {"tag_name": "v1.9.0", "prerelease": False, "draft": False, "assets": []},
+                {"tag_name": "v3.0.0", "prerelease": True, "draft": False, "assets": []},
+                {"tag_name": "v4.0.0", "assets": []},
+            ]
+            self.env["FAKE_RELEASES"] = json.dumps(releases)
+            self.output.write_text("")
+            return self._deps("tools").returncode, self.output.read_text().splitlines()
+
+        self.assertEqual(resolve(assets), (0, ["supercronic_sha_amd64=" + "a" * 64,
+                                               "supercronic_sha_arm64=" + "b" * 64, "supercronic_version=" + tag]))
+        self.assertRegex(log.read_text(), r"^-k 2 30 gh api https://api\.github\.com/")
+        for bad in (assets[:1], assets * 2, [], *([assets[0], {**assets[1], **change}] for change in (
+            {"digest": None}, {"digest": "sha256:short"}, {"digest": DIGEST}, {"browser_download_url": "untrusted"},
+        ))):
+            self.assertEqual(resolve(bad), (1, []), bad)
 
     def test_network_timeouts_reject_unbounded_values_before_network_calls(self) -> None:
         marker = self.repo / "network-called"
@@ -228,22 +235,25 @@ else:
                 self.assertFalse(marker.exists())
             self.env.pop(name, None)
 
-    def test_missing_timeout_fails_closed_and_mutation_control_catches_fallback(self) -> None:
-        marker = self.repo / "gh-called"
-        write_executable(self.bin / "gh", f"#!/bin/sh\nprintf called > '{marker}'\n")
+    def _isolate_command(self, command: str) -> Path:
+        marker = self.repo / f"{command}-called"
+        write_executable(self.bin / command, f"#!/bin/sh\nprintf called > '{marker}'\n")
         write_executable(self.bin / "dirname", "#!/bin/sh\nprintf 'scripts/ci\\n'\n")
-
         self.env["PATH"] = str(self.bin)
+        return marker
+
+    def test_missing_timeout_fails_closed_and_mutation_control_catches_fallback(self) -> None:
+        marker = self._isolate_command("gh")
         result = self._deps("tools")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("requires timeout or gtimeout", result.stderr)
         self.assertFalse(marker.exists())
 
         source = (ROOT / "scripts/ci/dependencies.sh").read_text(encoding="utf-8")
-        expected_guard = '        fail "gh api requires timeout or gtimeout to enforce DEPS_GH_TIMEOUT"'
+        expected_guard = 'fail "$1 requires timeout or gtimeout to enforce DEPS_$timeout_var"'
         self.assertEqual(source.count(expected_guard), 1)
         mutated = self.repo / "scripts" / "ci" / "deps-mutated.sh"
-        mutated.write_text(source.replace(expected_guard, '        gh api "$@"', 1), encoding="utf-8")
+        mutated.write_text(source.replace(expected_guard, '{ "$@"; return; }', 1), encoding="utf-8")
         mutated.chmod(0o755)
         result = run(str(mutated), "tools", cwd=self.repo, env=self.env)
         self.assertNotEqual(result.returncode, 0)
@@ -259,15 +269,12 @@ else:
         self.assertLess(elapsed, 2.5)
 
     def test_gtimeout_is_an_accepted_bounded_fallback(self) -> None:
-        marker = self.repo / "gh-called"
+        marker = self._isolate_command("gh")
         timeout_log = self.repo / "gtimeout-args"
-        write_executable(self.bin / "gh", f"#!/bin/sh\nprintf called > '{marker}'\n")
-        write_executable(self.bin / "dirname", "#!/bin/sh\nprintf 'scripts/ci\\n'\n")
         write_executable(
             self.bin / "gtimeout",
             f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{timeout_log}'\nshift 3\nexec \"$@\"\n",
         )
-        self.env["PATH"] = str(self.bin)
         result = self._deps("tools")
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(marker.exists())
@@ -275,36 +282,50 @@ else:
 
     def test_apk_and_rebuild_decisions_fail_closed(self) -> None:
         write_executable(self.bin / "timeout", "#!/bin/sh\nshift 3\nexec \"$@\"\n")
-        write_executable(self.bin / "docker", "#!/bin/sh\nprintf 'zlib 1.2.13-r0 1.2.13-r1\\n'\n")
-        result = self._deps("apk", "image", check=True)
-        self.assertIn("upgradable packages: 1", result.stdout)
-        self.assertIn("count=1", self.output.read_text(encoding="utf-8"))
-        self.assertNotEqual(self._deps("rebuild-needed", "0", "0").returncode, 0)
-        self.assertNotEqual(self._deps("rebuild-needed", "1", "0").returncode, 0)
-        self.assertEqual(self._deps("rebuild-needed", "0", "1").returncode, 0)
-        self.assertEqual(self._deps("rebuild-needed", "1", "1").returncode, 0)
-        self.assertEqual(self._deps("rebuild-needed", "bad", "2").returncode, 2)
+        write_executable(self.bin / "docker", '#!/bin/sh\nprintf "%s\\n" "$APK_ROWS"\n')
+        for rows in ("unexpected output", "bad apk row", "zlib-1.0-r0 < 1.1-r0\ntruncated"):
+            self.env["APK_ROWS"] = rows
+            self.assertNotEqual(self._deps("apk", "image").returncode, 0, rows)
+            self.assertEqual(self.output.read_text(), "")
+        for rows, count in (("", 0), ("Installed: Available:\nzlib-1.0-r0 < 1.1-r0", 1), ("zlib 1.0-r0 1.1-r0", 1)):
+            self.env["APK_ROWS"] = rows
+            self.output.write_text("")
+            self.assertIn(f"upgradable packages: {count}", self._deps("apk", "image", check=True).stdout)
+            self.assertIn(f"count={count}", self.output.read_text().splitlines())
+        for base, published, code in (
+            ("0", "0", 1), ("1", "0", 1), ("0", "1", 0), ("1", "1", 0), ("bad", "2", 2), ("0", "", 2),
+        ):
+            self.assertEqual(self._deps("rebuild-needed", base, published).returncode, code, (base, published))
+        self.assertEqual(self._deps("rebuild-needed", "0", "0", "extra").returncode, 2)
         self.assertEqual(self._deps("unknown").returncode, 2)
+
+    def _check_step_codes(self, script: str, variable: str, cases: dict[str, int]) -> None:
+        for value, code in cases.items():
+            with self.subTest(variable=variable, value=value):
+                result = run("/bin/bash", "-c", script, cwd=self.repo, env=self.env | {variable: value})
+                self.assertEqual(result.returncode, code, result.stderr)
+
+    def test_package_count_workflow_gates(self) -> None:
+        workflows = ROOT / ".github/workflows"
+        rebuild = workflow_step_script((workflows / "dependency_updates.yml").read_text(), "Rebuild when only Alpine packages moved")
+        write_executable(self.bin / "timeout", "#!/bin/sh\nexit 42\n")
+        self.env.update(GITHUB_REPOSITORY="owner/repository", APK_COUNT="0")
+        self._check_step_codes(rebuild, "PUBLISHED_APK_COUNT", {"bad": 2, "": 2, "0": 0, "1": 42})
+        verify = workflow_step_script((workflows / "build_and_deploy.yml").read_text(), "Assert no pending package upgrades")
+        write_executable(self.repo / "scripts/ci/dependencies.sh", '#!/bin/sh\nprintf "upgradable packages: %s\\n" "$COUNT"\n')
+        self.env.update(REGISTRY="registry.invalid", IMAGE_NAME="test", DIGEST=DIGEST)
+        self._check_step_codes(verify, "COUNT", {"bad": 1, "": 1, "0": 0, "1": 1, "1\nupgradable packages: 0": 1})
 
     def test_published_package_probe_script_fails_closed(self) -> None:
         workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
         script = workflow_step_script(workflow, "Validate the published package probe")
-        self.env["GITHUB_REPOSITORY"] = "owner/repository"
-        for outcome, code in (("failure", 1), ("", 1), ("success", 0)):
-            with self.subTest(outcome=outcome):
-                self.env["PUBLISHED_APK_OUTCOME"] = outcome
-                result = run("/bin/bash", "-c", script, cwd=self.repo, env=self.env)
-                self.assertEqual(result.returncode, code, result.stderr)
-        self.env["PUBLISHED_APK_OUTCOME"] = "failure"
+        self._check_step_codes(script, "PUBLISHED_APK_OUTCOME", {"failure": 1, "": 1, "success": 0})
         mutated = script.replace('if [ "$PUBLISHED_APK_OUTCOME" != "success" ]; then', "if false; then", 1)
-        self.assertEqual(run("/bin/bash", "-c", mutated, cwd=self.repo, env=self.env).returncode, 0)
+        self._check_step_codes(mutated, "PUBLISHED_APK_OUTCOME", {"failure": 0})
         self.assertNotIn("steps.apk.outputs.count != '0'", workflow)
 
     def test_docker_commands_fail_closed_without_a_timeout_program(self) -> None:
-        marker = self.repo / "docker-called"
-        write_executable(self.bin / "docker", f"#!/bin/sh\nprintf called > '{marker}'\n")
-        write_executable(self.bin / "dirname", "#!/bin/sh\nprintf 'scripts/ci\\n'\n")
-        self.env["PATH"] = str(self.bin)
+        marker = self._isolate_command("docker")
         result = self._deps("apk", "image")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("requires timeout or gtimeout", result.stderr)
@@ -346,7 +367,7 @@ class RepositoryHygieneTest(unittest.TestCase):
 
     def test_documentation_changes_do_not_trigger_production_builds(self) -> None:
         workflow = (ROOT / ".github/workflows/build_and_deploy.yml").read_text(encoding="utf-8"); ignore = workflow.split("    paths-ignore:\n", 1)[1].split("  schedule:\n", 1)[0]
-        entries = set(re.findall(r"^      - (\S+)$", ignore, re.MULTILINE)); required = {"README.md", "LICENSE", ".github/**", "docs/**", "tests/**", "scripts/ci/**"}
+        entries = set(re.findall(r"^      - (\S+)$", ignore, re.MULTILINE)); required = {"README.md", "CONTRIBUTING.md", "SECURITY.md", ".env.example", "LICENSE", ".github/**", "docs/**", "tests/**", "scripts/ci/**"}
         self.assertEqual((required <= entries, bool({"Dockerfile", "fly.toml", "config/**", "scripts/**"} & entries)), (True, False))
         self.assertNotIn("docs/**", set(re.findall(r"^      - (\S+)$", ignore.replace("      - docs/**\n", "", 1), re.MULTILINE)))
         self.assertNotIn("scripts/ci/**", set(re.findall(r"^      - (\S+)$", ignore.replace("      - scripts/ci/**\n", "", 1), re.MULTILINE)))
@@ -354,66 +375,82 @@ class RepositoryHygieneTest(unittest.TestCase):
     def test_production_and_notification_contracts_fail_closed(self) -> None:
         workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
         script = workflow_step_script(workflow, "Verify production release and runtime health")
-        digest, image = "sha256:" + "d" * 64, f"ghcr.io/owner/repository@sha256:{'d' * 64}"
-        release = [{"Version": 1, "Status": "complete", "InProgress": False, "ImageRef": image}]
-        machine = {"state": "started", "host_status": "ok", "checks": [{"status": "passing"}], "image_ref": {"registry": "ghcr.io", "repository": "owner/repository", "digest": digest}}
+        self.assertIn("OPERATION=verify-production bash scripts/ci/run_fly_operation.sh", script)
+        guard = '.Status | ascii_downcase) == "complete"'
+        fly = (ROOT / "scripts/ci/run_fly_operation.sh").read_text()
+        self.assertEqual(fly.count(guard), 1)
         with tempfile.TemporaryDirectory() as temporary:
-            root, binary = Path(temporary), Path(temporary) / "bin"; binary.mkdir()
-            write_executable(binary / "flyctl", '#!/bin/sh\ncase "$1" in releases) cat "$RELEASES_FIXTURE" ;; status) cat "$STATUS_FIXTURE" ;; *) exit 2 ;; esac\n')
-            env = os.environ | {"FLY_APP": "test-app", "EXPECTED_IMAGE": image, "FLY_LOG_REDACT": "s/x/y/", "PATH": f"{binary}:{os.environ['PATH']}", "RELEASES_FIXTURE": str(root / "r.json"), "STATUS_FIXTURE": str(root / "s.json")}
-            def audit(releases: object, status: object, command: str = script) -> subprocess.CompletedProcess[str]:
-                Path(env["RELEASES_FIXTURE"]).write_text(json.dumps(releases), encoding="utf-8")
-                Path(env["STATUS_FIXTURE"]).write_text(json.dumps(status), encoding="utf-8")
-                return run("/bin/bash", "-c", command, cwd=ROOT, env=env)
-            status = {"Status": "deployed", "Machines": [machine]}
-            self.assertEqual(audit(release, status).returncode, 0)
-            for item in ({**machine, "checks": []}, {**machine, "checks": [{"status": "critical"}]}, {**machine, "image_ref": {**machine["image_ref"], "digest": "sha256:" + "e" * 64}}):
-                self.assertNotEqual(audit(release, {"Status": "deployed", "Machines": [item]}).returncode, 0)
-            self.assertNotEqual(audit([{**release[0], "Status": "failed"}], status).returncode, 0)
-            self.assertNotEqual(audit([{**release[0], "Version": 0, "InProgress": True}, *release], status).returncode, 0)
-            env["EXPECTED_IMAGE"] = "ghcr.io/owner/repository@sha256:" + "f" * 64
-            self.assertNotEqual(audit(release, status).returncode, 0)
-            env["EXPECTED_IMAGE"] = image
-            mutated = script.replace('(($latest.Status // "" | ascii_downcase) == "complete")', "true", 1)
-            self.assertEqual(audit([{**release[0], "Status": "failed"}], status, mutated).returncode, 0)
+            binary = Path(temporary)
+            write_executable(binary / "flyctl", '#!/bin/sh\ncase "$1" in releases) echo "$RELEASES" ;; status) echo "$STATUS" ;; *) exit 2 ;; esac\n')
+            env = os.environ | {
+                "FLY_APP": "test-app", "EXPECTED_IMAGE": IMAGE, "PATH": f"{binary}:{os.environ['PATH']}",
+                "RELEASES": json.dumps([{**RELEASE, "Status": "failed"}]), "STATUS": json.dumps(STATUS),
+            }
+            self.assertNotEqual(run("bash", "-c", script, env=env).returncode, 0)
+            weakened = fly.replace(guard, '.Status | ascii_downcase) == "failed"', 1)
+            self.assertEqual(run("bash", "-c", weakened, env=env | {"OPERATION": "verify-production"}).returncode, 0)
             notify = workflow_step_script(workflow, "Send the failure through Telegram")
             token, chat = "123456789:token", "54321"
             write_executable(binary / "flyctl", '#!/bin/sh\ncase "$*" in *TELEGRAM_BOT_TOKEN*) printf "%s\\n" "$TELEGRAM_BOT_TOKEN" ;; *TELEGRAM_CHAT_ID*) printf "%s\\n" "$TELEGRAM_CHAT_ID" ;; *) exit 2 ;; esac\n')
-            write_executable(binary / "curl", '#!/bin/sh\nprintf \'%s\\nHTTP_STATUS=200\' "$CURL_BODY"\n')
+            write_executable(binary / "curl", '#!/bin/sh\nprintf "%s\\nHTTP_STATUS=%s" "$CURL_BODY" "${CURL_STATUS:-200}"\nexit "${CURL_RC:-0}"\n')
             notify_env = os.environ | {"FLY_API_TOKEN": "synthetic", "FLY_APP": "test-app", "PATH": f"{binary}:{os.environ['PATH']}", "TELEGRAM_BOT_TOKEN": token, "TELEGRAM_CHAT_ID": chat, "CURL_BODY": json.dumps({"ok": True, "result": {"chat": {"id": int(chat)}}}), "WORKFLOW": "Dependency Updates", "EVENT": "workflow_run", "SHA": "a" * 40, "RUN_URL": "https://github.com/owner/repository/actions/runs/1", "BUILD_RESULT": "failure", "CHECK_RESULT": "failure", "DEPENDABOT_RESULT": "skipped", "OPERATION_RESULT": "skipped", "AUDIT_RESULT": "skipped"}
             result = run("/bin/bash", "-c", notify, cwd=ROOT, env=notify_env)
             self.assertEqual(result.returncode, 0, result.stderr)
             output = result.stderr + result.stdout; self.assertEqual((output.count(token), output.count(chat)), (1, 1))
-            weakened = notify.replace('safe_body="${safe_body//"$chat_id"/<redacted>}"', 'body="${body//"$chat_id"/<redacted>}"', 1)
-            self.assertNotEqual(run("/bin/bash", "-c", weakened, cwd=ROOT, env=notify_env).returncode, 0)
+            for overrides in ({"CURL_BODY": '{"ok":true,"ok":false}'}, {"CURL_BODY": '{"ok":false,"ok":true}'},
+                              {"CURL_BODY": '{"ok":true,'}, {"CURL_BODY": ' ' * 65536 + '{"ok":true}'},
+                              {"CURL_STATUS": "503"}, {"CURL_RC": "18"}, {"CURL_BODY": '{"result":{"ok":true}}'},
+                              {"CURL_BODY": '{"ok":false,"description":"never-log-this-response"}'}):
+                result = run("bash", "-c", notify, env=notify_env | overrides)
+                self.assertNotEqual(result.returncode, 0, overrides)
+                self.assertNotIn("never-log-this-response", result.stdout + result.stderr)
+            guard = 'status != b"200"'
+            self.assertEqual(notify.count(guard), 1)
+            mutant = notify.replace(guard, 'False', 1)
+            self.assertEqual(run("bash", "-c", mutant, env=notify_env | {"CURL_STATUS": "503"}).returncode, 0)
 
     def test_automation_health_checks_use_fail_closed_contracts(self) -> None:
-        build = (ROOT / ".github/workflows/build_and_deploy.yml").read_text(encoding="utf-8")
-        dependency = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
-        cleanup = (ROOT / ".github/workflows/ghcr_cleanup.yml").read_text(encoding="utf-8")
-        checker = (ROOT / "scripts/ci/automation_health.py").read_text(encoding="utf-8")
-        for expected in ("event=schedule", "HEALTHY, UNHEALTHY, STALE, TARGET_FAILED = 0, 1, 3, 4"):
-            self.assertIn(expected, checker)
-        preflight = build[build.index("  rebuild_check:"):build.index("\n  build:")]
-        build_check = workflow_step_script(preflight, "Verify the nightly cleanup schedule")
-        self.assertIn('--display-title "Nightly cleanup"', build_check)
-        self.assertIn("--workflow ghcr_cleanup.yml", build_check)
-        self.assertIn("--max-age 172800", build_check)
-        self.assertIn('case "$result" in', build_check)
-        for expected in ("0) stale=false", "stale=true", "steps.cleanup.outputs.stale == 'true'", "nightly cleanup latest run failed; production audit reports it"):
-            self.assertIn(expected, preflight)
-        self.assertNotIn("needed=true", build_check)
+        workflows = ROOT / ".github/workflows"
+        build = (workflows / "build_and_deploy.yml").read_text()
+        cleanup = (workflows / "ghcr_cleanup.yml").read_text()
+        dependency = (workflows / "dependency_updates.yml").read_text()
+        preflight, publisher = build.split("\n  build:\n")
+        publish, deploy = publisher.split("\n  deploy:\n")
+        self.assertNotIn("concurrency:", preflight)
+        self.assertIn("group: ghcr-registry", publish)
+        self.assertIn("group: fly-deploy", deploy)
+        self.assertNotIn("group: ghcr-registry", deploy)
+        self.assertIn("needs: registry_window", cleanup)
+        self.assertEqual(dependency_watchdog_errors(cleanup), [])
+        self.assertLess(publish.index("id: guard"), publish.index("Promote the verified image"))
+        self.assertIn("if: steps.guard.outputs.promote == 'true'", publish)
+        self.assertIn("promote: ${{ steps.guard.outputs.promote }}", publish)
+        self.assertIn("if: needs.build.outputs.promote == 'true'", deploy)
+        self.assertIn("if: github.event_name == 'schedule'\n        continue-on-error: true", preflight)
+        self.assertIn('--display-title "Nightly cleanup" --max-age 172800', preflight)
         audit = workflow_step_script(dependency, "Verify scheduled automation health")
-        for expected in ('--workflow ghcr_cleanup.yml', "--job dependency_watchdog", '"Dependency watchdog"', '"Nightly cleanup"', "--max-age 172800"):
-            self.assertIn(expected, audit)
+        self.assertIn('"Dependency watchdog" --max-age 64800', audit)
+        self.assertIn('"Nightly cleanup" --max-age 172800', audit)
+        for first, second in ((0, 0), (1, 0), (0, 4), (4, 1)):
+            stub = f"timeout() {{ echo $7; if [[ $7 == cleanup ]]; then return {second}; else return {first}; fi; }}\n"
+            result = run("bash", "-c", stub + audit)
+            self.assertEqual(result.stdout.splitlines(), ["dependency_watchdog", "cleanup"])
+            self.assertEqual(result.returncode, int(bool(first or second)))
         self.assertNotIn("--workflow dependency_updates.yml", audit)
         self.assertNotIn("--workflow build_and_deploy.yml", audit)
-        watchdog = workflow_step_script(cleanup, "Restart stale automations")
-        for expected in ("check_and_restart build_and_deploy.yml rebuild_check 691200", "check_and_restart dependency_updates.yml check 64800", "gh workflow run", 'case "$result" in', "its own workflow reports the root cause"):
-            self.assertIn(expected, watchdog)
-        for script in (build_check, audit, watchdog):
-            for obsolete in ("MAX_AGE_SECONDS", "runs?event=schedule", 'select(.conclusion == "success")'):
-                self.assertNotIn(obsolete, script)
+        guard = workflow_step_script(publish, "Check whether a newer build has taken over")
+        current = dict(id=1, run_number=1, event="push", head_branch="main", head_sha="a" * 40)
+        env = os.environ | dict(GITHUB_RUN_NUMBER="1", GITHUB_SHA="a" * 40, GITHUB_OUTPUT="/dev/stdout",
+                                GITHUB_REPOSITORY="owner/repo")
+        for event, outcome, expected in (("schedule", "skipped", "true"), ("schedule", "success", "false"),
+                                         ("push", None, "false"), ("invalid", None, None)):
+            newer = current | dict(id=2, run_number=2, event=event, head_sha="b" * 40)
+            env["RUNS"] = json.dumps({"workflow_runs": [newer, current]})
+            env["JOBS"] = json.dumps({"total_count": 1, "jobs": [{"name": "build", "conclusion": outcome}]})
+            stub = 'timeout() { if [[ $4 == */runs/2/jobs* ]]; then echo "$JOBS"; else echo "$RUNS"; fi; }\n'
+            result = run("bash", "-c", stub + guard, env=env)
+            self.assertEqual(result.returncode == 0, expected is not None, result.stderr)
+            self.assertEqual(result.stdout.strip(), f"promote={expected}" if expected else "")
 
     def test_merged_dependency_does_not_dispatch_a_duplicate_build(self) -> None:
         workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
@@ -426,8 +463,8 @@ class RepositoryHygieneTest(unittest.TestCase):
         for expected in ("refusing unexpected dependency path", "production_audit:", "verify-production"): self.assertIn(expected, workflow)
         self.assertIn("verify_vaultwarden_release()", (ROOT / "scripts/ci/dependencies.sh").read_text(encoding="utf-8"))
         build = (ROOT / ".github/workflows/build_and_deploy.yml").read_text(encoding="utf-8")
-        self.assertIn("for platform in linux/amd64 linux/arm64", build)
-        self.assertIn(r"^sha256:[0-9a-f]{64}$", build)
+        self.assertIn('INDEX_DIGEST: ${{ steps.publish.outputs.digest }}', build)
+        self.assertIn('grep -Fxq "index=$INDEX_DIGEST" <<< "$record"', build)
         self.assertIn("DOCKER_BUILD_RECORD_UPLOAD: false", build)
         preflight = build[build.index("  rebuild_check:"):build.index("\n  build:")]
         build_check = workflow_step_script(preflight, "Verify the nightly cleanup schedule")
@@ -453,33 +490,83 @@ class RepositoryHygieneTest(unittest.TestCase):
 
     def test_dependency_merge_waits_fail_fast_only_on_required_check(self) -> None:
         workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
-        script = workflow_step_script(workflow, "Build and deploy after the merge")
-        def run_case(payload: str) -> tuple[subprocess.CompletedProcess[str], bool]:
-            with tempfile.TemporaryDirectory() as name:
-                root = Path(name); binary = root / "bin"; binary.mkdir(); slept = root / "slept"
-                (root / "payload").write_text(payload, encoding="utf-8")
-                write_executable(binary / "gh", '#!/bin/sh\ncase "$*" in *state,statusCheckRollup*) cat "$PAYLOAD";; *) exit 2;; esac')
-                write_executable(binary / "timeout", '#!/bin/sh\nshift\nexec "$@"\n')
-                write_executable(binary / "sleep", f'#!/bin/sh\ntouch "{slept}"\n')
-                env = os.environ | {"PATH": f"{binary}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "owner/repository", "NUMBER": "1", "PAYLOAD": str(root / "payload")}
-                return subprocess.run(["/bin/bash", "-c", script], env=env, capture_output=True, text=True, check=False), slept.exists()
-        failed, slept = run_case('{"state":"OPEN","statusCheckRollup":[{"name":"validate","status":"COMPLETED","conclusion":"FAILURE"}]}')
-        self.assertNotEqual(0, failed.returncode); self.assertIn("required validation failed", failed.stderr); self.assertFalse(slept)
-        pending, slept = run_case('{"state":"OPEN","statusCheckRollup":[{"name":"validate","status":"IN_PROGRESS","conclusion":null},{"name":"CodeQL","status":"COMPLETED","conclusion":"FAILURE"}]}')
-        self.assertIn("dependency pull request did not merge", pending.stderr); self.assertNotIn("required validation failed", pending.stderr); self.assertTrue(slept)
+        merge = workflow_step_script(workflow, "Build and deploy after the merge")
+        release = workflow_step_script(workflow, "Release the held validate run")
+        self.assertIn('git push --force-with-lease="$ref:$lease"', workflow_step_script(workflow, "Open the dependency PR"))
+        head, commit = "a" * 40, "b" * 40
+        passed = {"name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS"}
+        failed = {**passed, "conclusion": "FAILURE"}
+        opened = {"state": "OPEN", "headRefOid": head, "baseRefName": "main"}
+        merged = {**opened, "state": "MERGED", "mergeCommit": {"oid": commit}, "statusCheckRollup": [passed]}
+        stub = r'''
+        unset SECONDS; SECONDS=0
+        sleep() { echo waited >&2; (( SECONDS += $1 )); if (( SECONDS >= READY )); then PR="$MERGED"; fi; }
+        timeout() {
+          case "$*" in
+            *"gh pr view "*) echo "$PR" ;;
+            *"/approve") echo "approved ${!#}" >&2 ;;
+            *"/actions/"*) if (( SECONDS < READY )); then echo '{"workflow_runs":[]}'; else echo "$RUNS"; fi ;;
+            *"/git/ref/heads/main"*) echo "$TIP" ;;
+            *"gh workflow run "*) echo dispatched >&2 ;;
+            *) exit 99 ;;
+          esac
+        }
+        '''
+        def probe(pr=merged, runs=(), tip=commit, script=merge, ready=0):
+            env = {"PATH": os.environ["PATH"], "GITHUB_REPOSITORY": "owner/repo", "NUMBER": "1", "SHA": head,
+                   "HEAD_SHA": head, "TIP": tip, "PR": json.dumps(pr), "MERGED": json.dumps(merged),
+                   "RUNS": json.dumps({"workflow_runs": runs}), "READY": str(ready)}
+            result = run("/bin/bash", "-c", stub + script, env=env)
+            self.assertNotIn(result.returncode, (99, 127), result.stderr)
+            return result.returncode, result.stderr
+
+        for pr in ({**opened, "state": "CLOSED"}, {**opened, "headRefOid": commit}, {**merged, "headRefOid": commit},
+                   {**merged, "mergeCommit": None}, {**merged, "mergeCommit": {"oid": "short"}},
+                   {**merged, "statusCheckRollup": []}, {**merged, "statusCheckRollup": [failed]}):
+            code, log = probe(pr)
+            self.assertTrue(code and "waited" not in log and "dispatched" not in log, (pr, log))
+        for failure in (failed, {"context": "validate", "state": "ERROR"}):
+            code, log = probe({**opened, "statusCheckRollup": [passed, failure]})
+            self.assertTrue(code and "required validation failed" in log and "waited" not in log, log)
+        push = {"id": 5, "event": "push", "path": ".github/workflows/build_and_deploy.yml", "head_sha": commit, "head_branch": "main"}
+        waiting = {**opened, "statusCheckRollup": [{"name": "validate", "status": "IN_PROGRESS"}, {**failed, "name": "optional"}]}
+        self.assertEqual(probe(waiting, [push], ready=35 * 60), (0, "waited\n" * 140))
+        code, log = probe(waiting, ready=60 * 60)
+        self.assertTrue(code and "timed out" in log and "dispatched" not in log, log)
+        group, jobs = workflow.split("concurrency:", 1)[1].split("jobs:", 1)
+        for key in ("conclusion != 'success'", "github.run_id", "pull_request.number", "inputs.operation != 'none'", "'check'"):
+            self.assertIn(key, group)
+        self.assertIn("timeout-minutes: 90", jobs.split("  dependabot_automerge:", 1)[0])
+        self.assertEqual(probe(runs=[push]), (0, ""))
+        self.assertEqual(probe(), (0, "waited\n" * 11 + "dispatched\n"))
+        for code, log in (probe(tip=head), probe(runs=[{}]), probe(runs=None), probe(runs=[{**push, "head_sha": head}]),
+                          probe(runs=[{**push, "head_branch": "other"}]), probe({**merged, "baseRefName": "other"})):
+            self.assertTrue(code and "dispatched" not in log, log)
+        held = {"id": 7, "event": "pull_request", "path": ".github/workflows/validate.yml", "head_sha": head,
+                "status": "completed", "conclusion": "action_required"}
+        other = [{**held, "id": 9, "head_sha": commit}, {**held, "id": 8, "path": "other.yml"}, {**held, "id": 11, "event": "push"}]
+        self.assertEqual(probe(runs=other + [held], script=release), (0, "approved repos/owner/repo/actions/runs/7/approve\n"))
+        started = {**held, "id": 10, "status": "in_progress", "conclusion": None}
+        self.assertEqual(probe(runs=[held, started], script=release, ready=240), (0, "waited\n" * 24))
+        self.assertEqual(probe(runs=[{**held, "conclusion": "success"}], script=release), (0, ""))
+        self.assertEqual(probe(runs=other, script=release), (1, "waited\n" * 30 + f"validate did not appear for {head}\n"))
 
     def test_target_failure_warnings_do_not_fail_monitors(self) -> None:
-        read = lambda path: (ROOT / path).read_text(encoding="utf-8")
-        build = workflow_step_script(read(".github/workflows/build_and_deploy.yml"), "Verify the nightly cleanup schedule")
-        watchdog = workflow_step_script(read(".github/workflows/ghcr_cleanup.yml"), "Restart stale automations")
-        with tempfile.TemporaryDirectory() as name:
-            root = Path(name); binary = root / "bin"; binary.mkdir(); output = root / "output"; output.write_text("", encoding="utf-8")
-            write_executable(binary / "python3", "#!/bin/sh\nexit 4\n"); write_executable(binary / "timeout", '#!/bin/sh\nshift\nexec "$@"\n')
-            env = os.environ | {"PATH": f"{binary}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output)}
-            preflight = subprocess.run(["/bin/bash", "-c", build], env=env, capture_output=True, text=True, check=False)
-            result = subprocess.run(["/bin/bash", "-c", watchdog], env=env, capture_output=True, text=True, check=False)
-            self.assertEqual(0, preflight.returncode); self.assertIn("production audit reports it", preflight.stdout); self.assertEqual("stale=false", output.read_text(encoding="utf-8").strip())
-            self.assertEqual(0, result.returncode); self.assertIn("its own workflow reports the root cause", result.stdout)
+        workflows = ROOT / ".github/workflows"
+        build = (workflows / "build_and_deploy.yml").read_text()
+        probe = workflow_step_script(build, "Verify the nightly cleanup schedule")
+        for code in (0, 1, 3, 4, 124):
+            stub = f'timeout() {{ if [[ $2 == gh ]]; then echo dispatch; else return {code}; fi; }}\n'
+            result = run("bash", "-c", stub + probe, env=os.environ | {"GITHUB_REPOSITORY": "owner/repo"})
+            self.assertEqual(result.returncode, code if code in (1, 124) else 0)
+            self.assertEqual(result.stdout.count("dispatch"), int(code == 3))
+            if code == 4:
+                self.assertIn("production audit reports it", result.stdout)
+        cleanup = (workflows / "ghcr_cleanup.yml").read_text()
+        watchdog = workflow_step_script(cleanup, "Restart stale automations")
+        result = run("bash", "-c", "timeout() { return 4; }\n" + watchdog)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.count("its own workflow reports the root cause"), 2)
 
     def test_scheduled_automation_skips_idle_rebuilds_and_closes_stale_bots(self) -> None:
         build = (ROOT / ".github/workflows/build_and_deploy.yml").read_text(encoding="utf-8")
@@ -527,7 +614,7 @@ class RepositoryHygieneTest(unittest.TestCase):
             rows = ((11, "2026-10-20T00:00:00Z", False, "old.dockerbuild"), (12, "2026-10-28T00:00:00Z", True, "expired.dockerbuild"), (13, "2026-10-28T00:00:00Z", False, "fresh.dockerbuild"), (14, "2026-10-20T00:00:00Z", False, "report.zip"))
             artifacts.write_text(json.dumps({"artifacts": [{"id": i, "created_at": at, "expired": expired, "name": name} for i, at, expired, name in rows]}), encoding="utf-8")
             rows = ((21, "2026-10-20T00:00:00Z", "buildkit-old"), (22, "2026-10-28T00:00:00Z", "buildkit-fresh"), (23, "2026-10-20T00:00:00Z", "index-buildkit-old"), (24, "2026-10-20T00:00:00Z", "python-old"))
-            caches.write_text(json.dumps({"actions_caches": [{"id": i, "last_accessed_at": at, "key": key} for i, at, key in rows]}), encoding="utf-8")
+            caches.write_text(json.dumps({"actions_caches": [{"id": i, "last_accessed_at": at, "key": key, "ref": "refs/heads/main"} for i, at, key in rows]}), encoding="utf-8")
             write_executable(binary / "date", "#!/bin/sh\nprintf '2026-10-24T00:00:00Z\\n'\n")
             write_executable(binary / "timeout", "#!/bin/sh\nshift\nexec \"$@\"\n")
             write_executable(binary / "gh", r"""#!/bin/sh
@@ -549,43 +636,85 @@ esac
             self.assertFalse(deletes.exists())
 
     def test_published_manifest_and_digest_are_strict(self) -> None:
-        workflow = (ROOT / ".github/workflows/build_and_deploy.yml").read_text(encoding="utf-8")
-        manifest = workflow_step_script(workflow, "Verify the multi-arch manifest")
-        digest = workflow_step_script(workflow, "Record the published amd64 digest")
-        dependency_workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
-        audit_image = workflow_step_script(dependency_workflow, "Resolve the latest published amd64 image")
+        index = "sha256:" + "b" * 64
+        amd = {"platform": {"os": "linux", "architecture": "amd64"}, "digest": DIGEST}
+        arm = {"platform": {"os": "linux", "architecture": "arm64"}, "digest": "sha256:" + "c" * 64}
+        image = "ghcr.io/owner/repository"
         with tempfile.TemporaryDirectory() as temporary:
-            root, binary = Path(temporary), Path(temporary) / "bin"; binary.mkdir(); output = root / "output"
-            write_executable(binary / "timeout", "#!/bin/sh\nshift\nexec \"$@\"\n")
-            write_executable(binary / "docker", "#!/bin/sh\nprintf '%s\\n' \"$DOCKER_OUTPUT\"\n")
-            env = os.environ | {"REGISTRY": "ghcr.io", "IMAGE_NAME": "owner/repository", "TIMESTAMP_TAG": "202610300615", "GITHUB_OUTPUT": str(output), "PATH": f"{binary}:{os.environ['PATH']}"}
-            expected = "sha256:" + "a" * 64
-            commands = {"manifest": manifest, "digest": digest, "audit": audit_image}
-            for name, value, passed, wanted in (("manifest", "linux/amd64\nlinux/arm64", True, ""), ("manifest", "linux/amd64", False, ""), ("digest", expected, True, f"digest={expected}"), ("digest", "sha256:short", False, ""), ("audit", expected, True, f"image=ghcr.io/owner/repository@{expected}"), ("audit", "sha256:short", False, "")):
-                with self.subTest(command=name, value=value):
-                    output.write_text("", encoding="utf-8"); env["DOCKER_OUTPUT"] = value
-                    result = run("/bin/bash", "-c", commands[name], cwd=ROOT, env=env)
-                    self.assertEqual(result.returncode == 0, passed, result.stderr)
-                    self.assertEqual(output.read_text(encoding="utf-8"), f"{wanted}\n" if wanted else "")
+            root = Path(temporary)
+            write_executable(root / "timeout", '#!/bin/sh\nshift 3\nexec "$@"\n')
+            write_executable(root / "docker", '#!/bin/sh\nprintf "%s\\n" "$MANIFEST"\nexit "$EXIT"\n')
+            env = os.environ | {"PATH": f"{root}:{os.environ['PATH']}", "EXIT": "0"}
+            for rows, valid in (([amd, arm], True), ([amd], False), ([amd, arm, amd], False),
+                                ([arm, {**amd, "digest": "short"}], False), ([amd, {**arm, "digest": DIGEST}], False),
+                                ([arm, {**amd, "platform": {"os": "windows", "architecture": "amd64"}}], False)):
+                payload = json.dumps({"digest": index, "manifests": rows})
+                args = ("scripts/ci/dependencies.sh", "manifest", image, "latest")
+                result = run(*args, env=env | {"MANIFEST": payload})
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+                expected = f"index={index}\ndigest={DIGEST}\nimage={image}@{DIGEST}\n"
+                self.assertEqual(result.stdout, expected if valid else "")
+            payload = json.dumps({"digest": index, "manifests": [amd, arm]})
+            for raw, code in (("bad", "0"), (payload, "1"), (payload + payload, "0")):
+                result = run(*args, env=env | {"MANIFEST": raw, "EXIT": code})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(result.stdout)
 
     def test_latest_is_promoted_only_after_runtime_verification(self) -> None:
-        workflow = (ROOT / ".github/workflows/build_and_deploy.yml").read_text(encoding="utf-8")
-        metadata = workflow.split("- name: Extract Docker metadata", 1)[1].split("- name: Verify timestamp tag", 1)[0]
-        self.assertNotIn("type=raw,value=latest", metadata)
+        workflow = (ROOT / ".github/workflows/build_and_deploy.yml").read_text()
+        self.assertNotIn("type=raw,value=latest", workflow)
         steps = ("Build and push multi-arch image", "Runtime smoke test the published image", "Promote the verified image to latest")
-        self.assertEqual([workflow.index(f"- name: {name}") for name in steps], sorted(workflow.index(f"- name: {name}") for name in steps))
-        promote = workflow_step_script(workflow, "Promote the verified image to latest")
-        self.assertIn('--tag "${image}:latest" "${image}@${index_digest}"', promote)
-        guard = 'if [ "$latest_index" != "$index_digest" ] || [ "$latest_amd64" != "$AMD64_DIGEST" ]; then'
-        block = promote[promote.index(guard):promote.index("\nfi\n", promote.index(guard)) + 4]
-        source = "sha256:" + "b" * 64
-        env = os.environ | {"LATEST_INDEX": source, "LATEST_AMD64": DIGEST}
-        script = f'index_digest={source}; AMD64_DIGEST={DIGEST}; latest_index=$LATEST_INDEX; latest_amd64=$LATEST_AMD64\n' + block
-        self.assertEqual(run("/bin/bash", "-c", script, env=env).returncode, 0)
-        for key, value in (("LATEST_INDEX", "sha256:" + "c" * 64), ("LATEST_AMD64", "sha256:" + "d" * 64)):
-            self.assertNotEqual(run("/bin/bash", "-c", script, env=env | {key: value}).returncode, 0)
-        mutated = script.replace(guard, "if false; then", 1)
-        self.assertEqual(run("/bin/bash", "-c", mutated, env=env | {"LATEST_INDEX": "sha256:" + "c" * 64}).returncode, 0)
+        self.assertLess(workflow.index(steps[0]), workflow.index(steps[1]))
+        self.assertLess(workflow.index(steps[1]), workflow.index(steps[2]))
+        promotion = workflow_step_script(workflow, steps[2])
+        checks = ('grep -Fxq "index=$INDEX_DIGEST"', 'grep -Fxq "digest=$AMD64_DIGEST"')
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "out"
+            env = os.environ | {"REGISTRY": "ghcr.io", "IMAGE_NAME": "owner/repo", "INDEX_DIGEST": "sha256:" + "b" * 64,
+                                "AMD64_DIGEST": DIGEST, "PATH": f"{tmp}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output)}
+            write_executable(Path(tmp) / "timeout", '#!/bin/sh\nif [ "$1" = -k ]; then shift 3; else shift; fi\nexec "$@"\n')
+            write_executable(Path(tmp) / "docker", textwrap.dedent(r'''
+                #!/bin/sh
+                if [ "$3" = create ]; then
+                    [ "$4" = --tag ] && [ "$5" = ghcr.io/owner/repo:latest ] && [ "$6" = "ghcr.io/owner/repo@$INDEX_DIGEST" ]
+                else
+                    echo "$MANIFEST"
+                fi
+            ''').lstrip())
+            other = "sha256:" + "d" * 64
+            for index, amd, valid in ((env["INDEX_DIGEST"], DIGEST, True), (other, DIGEST, False),
+                                      (env["INDEX_DIGEST"], other, False)):
+                rows = [{"platform": {"os": "linux", "architecture": arch}, "digest": value}
+                        for arch, value in (("amd64", amd), ("arm64", "sha256:" + "c" * 64))]
+                payload = json.dumps({"digest": index, "manifests": rows})
+                result = run("bash", "-c", promotion, env=env | {"MANIFEST": payload})
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+                guard = checks[0] if index != env["INDEX_DIGEST"] else checks[1]
+                self.assertEqual(promotion.count(guard), 1)
+                mutated = promotion.replace(guard, "true", 1)
+                result = run("bash", "-c", mutated, env=env | {"MANIFEST": payload})
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_deploy_requires_the_current_latest_amd64_image(self) -> None:
+        workflow = (ROOT / ".github/workflows/build_and_deploy.yml").read_text()
+        deploy = workflow.split("\n  deploy:\n")[1]
+        script = workflow_step_script(deploy, "Deploy and verify the published image")
+        expected = IMAGE.split("@")[1]
+        for amd, code, allowed in ((DIGEST, 0, False), (expected, 1, False), (expected, 0, True)):
+            with self.subTest(amd=amd, code=code), tempfile.TemporaryDirectory() as tmp:
+                called = Path(tmp) / "called"
+                rows = [{"platform": {"os": "linux", "architecture": arch}, "digest": digest}
+                        for arch, digest in (("amd64", amd), ("arm64", "sha256:" + "c" * 64))]
+                env = {"PATH": f"{tmp}:{os.environ['PATH']}", "REGISTRY": "ghcr.io", "IMAGE_NAME": "owner/repo",
+                       "EXPECTED_IMAGE": IMAGE, "FLY_APP": "test-app", "DEPLOY_VERIFY_TIMEOUT_SECONDS": "0",
+                       "MANIFEST": json.dumps({"digest": "sha256:" + "b" * 64, "manifests": rows}),
+                       "CALLED": str(called), "RELEASES": json.dumps([RELEASE]), "STATUS": json.dumps(STATUS)}
+                write_executable(Path(tmp) / "docker", f'#!/bin/sh\n[ "$4" = ghcr.io/owner/repo:latest ] || exit 2\necho "$MANIFEST"\nexit {code}\n')
+                write_executable(Path(tmp) / "flyctl", '#!/bin/sh\necho "$1" >> "$CALLED"\ncase "$1" in releases) echo "$RELEASES" ;; status) echo "$STATUS" ;; esac\n')
+                result = run("bash", "-c", script, env=env)
+                calls = called.read_text().splitlines() if called.exists() else []
+                self.assertEqual(calls, ["deploy", "releases", "status"] if allowed else [])
+                self.assertEqual(result.returncode == 0, allowed, result.stderr)
 
     def test_runtime_shell_retries_only_interrupted_attempts(self) -> None:
         started, ended, passed = "__runtime_smoke_started__", "__runtime_smoke_ended__=", "__runtime_smoke_passed__"
@@ -611,6 +740,15 @@ esac
         suite, docker_mock = run_case(clean_exit_without_markers)
         self.assertEqual(docker_mock.call_count, 1); suite.ok.assert_not_called()
         suite.bad.assert_called_once_with("rejected: shell case exited without lifecycle markers")
+
+    def test_runtime_shell_rejects_an_intermediate_failure(self) -> None:
+        def execute(*args, **_):
+            return run("sh", *args[args.index("-c"):])
+
+        with mock.patch.object(runtime_smoke, "docker", execute), mock.patch.object(runtime_smoke, "suite") as suite, mock.patch("sys.stderr", io.StringIO()):
+            runtime_smoke.expect_shell("image", "set -eu\nfalse\ntrue", "accepted", "rejected")
+            suite.bad.assert_called_once_with("rejected")
+            suite.ok.assert_not_called()
 
     def test_runtime_files_have_one_process_model_and_static_ranges(self) -> None:
         service = (ROOT / "scripts/container/services.sh").read_text(encoding="utf-8")
@@ -651,7 +789,8 @@ esac
                 bounded += any(flag in block for flag in ("--max-time", " -m "))
         self.assertGreater(calls, 0); self.assertEqual(calls, bounded)
         deps = (ROOT / "scripts/ci/dependencies.sh").read_text(encoding="utf-8")
-        for expected in ('timeout -k 2 "$GH_TIMEOUT" gh api', 'gtimeout -k 2 "$GH_TIMEOUT" gh api', 'timeout -k 5 "$DOCKER_TIMEOUT" docker "$@"', 'gtimeout -k 5 "$DOCKER_TIMEOUT" docker "$@"', 'rows="$(docker_bounded run --rm'): self.assertIn(expected, deps)
+        for expected in ('bounded GH_TIMEOUT "$GH_TIMEOUT" 2 gh api', 'bounded DOCKER_TIMEOUT "$DOCKER_TIMEOUT" 5 docker', 'rows="$(docker_bounded run --rm'):
+            self.assertIn(expected, deps)
         self.assertNotIn('\n        gh api "$@"', deps)
 
     def test_recurring_regressions_stay_documented(self) -> None:
@@ -679,7 +818,8 @@ esac
         self.assertNotIn('printf \'%s\' "$body" > "$STATUS_FILE"', restic)
         self.assertIn("refusing to create a new log", restic)
         self.assertIn("-mmin +10080", restic)
-        self.assertIn('send_telegram "Task Failed: ${CURRENT_STEP:-backup} (exit ${FAIL_EXIT:-$rc})"', restic)
+        self.assertIn('reason="${CURRENT_STEP:-backup} (exit ${FAIL_EXIT:-$rc})"', restic)
+        self.assertIn('send_telegram "Task Failed: $reason"', restic)
         self.assertIn("docs/recurring_issues.md", (ROOT / "README.md").read_text(encoding="utf-8"))
 
     def test_security_randomness_uses_operating_system_entropy(self) -> None:
@@ -729,62 +869,127 @@ esac
 
 
 class PerformanceHarnessTest(unittest.TestCase):
-    def result(self, median: float) -> Result:
-        return Result(
-            name="scenario",
-            baseline_median_ms=None,
-            median_ms=median,
-            p95_ms=median,
-            peak_bytes=1,
-            peak_budget_bytes=2,
-            budget_ms=200,
-            baseline_delta_percent=None,
-        )
+    def result(self, median: float, name: str = "scenario") -> performance.Result:
+        return performance.summarize(name, [performance.Sample(median, 1)], 200, 2)
 
     def test_baseline_drift_gate_has_a_real_boundary(self) -> None:
-        self.assertTrue(apply_baseline(self.result(110), {"scenario": 100}).passed)
-        self.assertFalse(apply_baseline(self.result(110.01), {"scenario": 100}).passed)
-        self.assertTrue(apply_baseline(self.result(9.99), {"scenario": 8}).passed)
-        self.assertFalse(apply_baseline(self.result(10.01), {"scenario": 8}).passed)
+        for baseline, boundary in ((100, 110), (8, 10)):
+            self.assertTrue(performance.apply_baseline(self.result(boundary), {"scenario": baseline}).passed)
+            self.assertFalse(performance.apply_baseline(self.result(boundary + 0.01), {"scenario": baseline}).passed)
         with self.assertRaisesRegex(ValueError, "missing scenario"):
-            apply_baseline(self.result(1), {})
+            performance.apply_baseline(self.result(1), {})
 
     def test_missing_or_zero_memory_measurements_fail_closed(self) -> None:
-        self.assertEqual(parse_docker_memory("12.5MiB / 256MiB"), 13_107_200)
-        for output in ("", "0B / 1GiB", "not-a-measurement"):
-            with self.subTest(output=output):
-                with self.assertRaisesRegex(ValueError, "memory value"):
-                    parse_docker_memory(output)
-        result = self.result(1)
-        self.assertFalse(
-            Result(
-                name=result.name,
-                baseline_median_ms=None,
-                median_ms=result.median_ms,
-                p95_ms=result.p95_ms,
-                peak_bytes=0,
-                peak_budget_bytes=result.peak_budget_bytes,
-                budget_ms=result.budget_ms,
-                baseline_delta_percent=None,
-            ).passed
-        )
+        self.assertEqual(performance.parse_docker_memory("12.5MiB / 256MiB"), 13_107_200)
+        invalid = ("", "0B / 1GiB", "not-a-measurement", "N/A / 1GiB", " / 2MiB", "-1B", "1BB", "1B\n2B")
+        for output in invalid:
+            with self.subTest(output=output), self.assertRaisesRegex(ValueError, "memory value"):
+                performance.parse_docker_memory(output)
+        for changes in ({"peak_bytes": 0}, {"peak_bytes": True}, {"peak_bytes": 1.5},
+                        {"median_ms": float("inf")}, {"median_ms": True}, {"p95_ms": 0.1},
+                        {"baseline_median_ms": float("nan")}):
+            self.assertFalse(replace(self.result(1), **changes).passed, changes)
+
+    def test_json_baselines_require_unique_names_and_positive_finite_numbers(self) -> None:
+        path = mock.Mock(spec=Path)
+        metadata = performance.baseline_metadata(7)
+        for key in ("script_version", "python", "sqlite", "machine", "system", "cpu_count", "samples",
+                    "fixture_rows", "payload_bytes", "log_kib", "cidr_bytes"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "metadata mismatch"):
+                mismatch = metadata | {key: f"{metadata[key]}!"}
+                path.read_text.return_value = json.dumps({"metadata": mismatch, "medians_ms": {"a": 1}})
+                performance.load_baseline(path, 7)
+        invalid = ("true", "false", "null", '"1"', "0", "-1", "NaN", "Infinity", "-Infinity", "1e400", "9" * 400)
+        documents = ['{"a":' + value + '}' for value in invalid]
+        for document in [*documents, "[]", "{}", '{" ":1}', '{"a":1,"a":2}']:
+            with self.subTest(document=document), self.assertRaises(ValueError):
+                path.read_text.return_value = '{"metadata":' + json.dumps(metadata) + ',"medians_ms":' + document + '}'
+                performance.load_baseline(path, 7)
+
+    def test_invalid_samples_cannot_hide_in_aggregates(self) -> None:
+        valid = performance.Sample(5, 100)
+        for value in (True, 0, -1, float("nan"), float("inf"), None):
+            with self.subTest(count=value), self.assertRaises(ValueError):
+                performance.measure(lambda: None, value)
+            for field in ("elapsed_ms", "peak_bytes"):
+                samples = [valid, replace(valid, **{field: value}), valid]
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    performance.summarize("scenario", samples, 10, 200)
+
+    def test_timing_excludes_tracing_and_cleanup(self) -> None:
+        events = []
+
+        def operation():
+            events.append("profile" if tracemalloc.is_tracing() else "run")
+            return bytearray(4096)
+
+        def clock():
+            events.append("clock")
+            return len(events) * 1_000_000
+
+        with mock.patch.object(time, "perf_counter_ns", clock):
+            samples = performance.measure(operation, 5, cleanup=lambda: events.append("clean"))
+        timed = ["clock", "run", "clock", "clean"] * 5
+        self.assertEqual(events, ["run", "clean"] * 2 + timed + ["profile", "clean"] * 5)
+        self.assertEqual([sample.elapsed_ms for sample in samples], [2] * 5)
+        self.assertTrue(all(sample.peak_bytes >= 4096 for sample in samples))
+
+    def test_profile_error_stops_tracing(self) -> None:
+        with mock.patch.object(tracemalloc, "get_traced_memory", side_effect=OSError), self.assertRaises(OSError):
+            performance.measure(lambda: None, 5)
+        self.assertFalse(tracemalloc.is_tracing())
+
+    def test_container_failures_still_remove_the_container(self) -> None:
+        for output in ("0.010", "0.010\nN/A / 1GiB", "NaN\n1B", "0.010\n0B"):
+            with self.subTest(output=output), mock.patch.object(performance, "docker", return_value=output) as docker:
+                with self.assertRaises(ValueError):
+                    performance.benchmark_log_trim("image", 1)
+                self.assertEqual(docker.call_args.args[:2], ("rm", "-fv"))
+        timeout = subprocess.TimeoutExpired("docker", 15)
+        removed = subprocess.CompletedProcess([], 0, "")
+        with mock.patch.object(subprocess, "run", side_effect=[timeout, removed]) as run:
+            with self.assertRaisesRegex(RuntimeError, "exceeded"):
+                performance.benchmark_readiness("image", 1)
+            self.assertEqual(run.call_args.args[0][:3], ["docker", "rm", "-fv"])
+
+    def test_failed_run_preserves_previous_baseline(self) -> None:
+        names = ("cidr", "sqlite", "isolated_restore", "readiness", "log_trim")
+        benchmarks = {f"benchmark_{name}": mock.Mock(return_value=self.result(2.5, name)) for name in names}
+        benchmarks["benchmark_log_trim"].side_effect = [self.result(201), self.result(1), self.result(1, "log_trim")]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "baseline.json"
+            path.write_text('{"previous":12}', encoding="utf-8")
+            with (
+                mock.patch.multiple(performance, **benchmarks),
+                mock.patch.object(shutil, "which", return_value="docker"),
+                mock.patch("sys.argv", ["performance.py", "image", "--samples", "9", "--write-baseline", str(path)]),
+                mock.patch("sys.stdout", io.StringIO()),
+            ):
+                self.assertEqual(performance.main(), 1)
+                with mock.patch.object(Path, "replace", side_effect=OSError), self.assertRaises(OSError):
+                    performance.main()
+                self.assertEqual(json.loads(path.read_text()), {"previous": 12})
+                with self.assertRaisesRegex(ValueError, "legacy.*--write-baseline"):
+                    performance.load_baseline(path)
+                self.assertEqual(performance.main(), 0)
+            self.assertEqual(performance.load_baseline(path, 9), dict.fromkeys(names, 2.5) | {"log_trim": 1})
 
     def test_sqlite_restore_fixture_is_self_contained(self) -> None:
         with tempfile.TemporaryDirectory(prefix="vaultwarden-audit-", dir=os.environ.get("TMPDIR", "/tmp")) as temporary:
             source = Path(temporary) / "source.sqlite3"
             restored = Path(temporary) / "restored.sqlite3"
-            build_database(source)
+            performance.build_database(source)
             shutil.copyfile(source, restored)
             self.assertFalse(Path(f"{source}-wal").exists())
-            with sqlite3.connect(f"file:{restored}?mode=ro", uri=True) as connection:
+            with closing(sqlite3.connect(f"file:{restored}?mode=ro", uri=True)) as connection:
                 self.assertEqual(connection.execute("PRAGMA integrity_check").fetchone(), ("ok",))
                 self.assertEqual(connection.execute("SELECT count(*) FROM audit").fetchone(), (4096,))
 
     def test_baseline_files_are_confined_to_temporary_storage(self) -> None:
         with tempfile.NamedTemporaryFile(prefix="vaultwarden-audit-", suffix=".json") as temporary:
-            self.assertEqual(require_temporary_path(Path(temporary.name)).name, Path(temporary.name).name)
+            self.assertEqual(performance.require_temporary_path(Path(temporary.name)).name, Path(temporary.name).name)
         with self.assertRaisesRegex(ValueError, "temporary directory"):
-            require_temporary_path(ROOT / "baseline.json")
+            performance.require_temporary_path(ROOT / "baseline.json")
 
 
 if __name__ == "__main__":

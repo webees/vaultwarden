@@ -1,141 +1,217 @@
 #!/usr/bin/env python3
-"""Unit tests for scheduled workflow liveness checks."""
+"""Behavioral checks for scheduled workflow health and bounded recovery."""
 
-from __future__ import annotations
-
-import importlib.util
+import io
+import json
+import os
 import subprocess
+import sys
 import unittest
 from datetime import datetime, timezone
+from itertools import product
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-SPEC = importlib.util.spec_from_file_location("automation_health", ROOT / "scripts/ci/automation_health.py")
-assert SPEC and SPEC.loader
-HEALTH = importlib.util.module_from_spec(SPEC); SPEC.loader.exec_module(HEALTH)
+sys.path.insert(0, str(ROOT / "scripts/ci"))
+import automation_health as health
+
 NOW = datetime(2026, 10, 29, 12, 0, tzinfo=timezone.utc)
+TITLE = "Dependency watchdog"
+TARGET = "repos/owner/repository/actions/workflows"
 
-def run(*, run_id: int = 1, status: str = "completed", conclusion: str | None = "success",
-        created_at: str = "2026-10-29T11:00:00Z", event: str = "schedule",
-        title: str = "Dependency watchdog") -> dict[str, object]:
-    return {"id": run_id, "status": status, "conclusion": conclusion,
-            "created_at": created_at, "event": event, "display_title": title}
 
-def jobs(*, name: str = "check", status: str = "completed",
-         conclusion: str = "success") -> dict[str, object]:
-    return {"jobs": [{"name": name, "status": status, "conclusion": conclusion}]}
+def run(**fields):
+    return {
+        "id": 1, "status": "completed", "conclusion": "success", "event": "schedule",
+        "created_at": "2026-10-29T11:00:00Z", "display_title": TITLE, "head_branch": "main",
+        **fields,
+    }
+
+
+def job(name="check", conclusion="success", status="completed"):
+    return {"name": name, "status": status, "conclusion": conclusion}
+
 
 class AutomationHealthTest(unittest.TestCase):
-    def check(self, runs: list[object], *, state: str = "active", max_age: int = 7200,
-              title: str | None = None, job_payload: object | None = None) -> tuple[int, str]:
-        job = jobs() if job_payload is None else job_payload
-        payloads = [{"state": state}, {"workflow_runs": runs}, job]
-        return HEALTH.check_workflow("owner/repository", "workflow.yml", "check", max_age,
-                                     display_title=title, now=NOW, api=lambda _endpoint: payloads.pop(0))
+    def check(self, runs, *, jobs=None, workflow="workflow.yml", name="check", age=7200,
+              title=None, state="active", dispatches=None):
+        target = f"{TARGET}/{workflow}"
+        payloads = {
+            target: {"state": state},
+            f"{target}/runs?event=schedule&branch=main&per_page=100": {"workflow_runs": runs},
+            "repos/owner/repository/actions/runs/1/jobs?per_page=100": {"jobs": [job()] if jobs is None else jobs},
+        }
+        if dispatches is not None:
+            payloads[f"{target}/runs?event=workflow_dispatch&branch=main&per_page=100"] = {"workflow_runs": dispatches}
+        return health.check_workflow("owner/repository", workflow, name, age,
+                                     display_title=title, now=NOW, api=payloads.pop)
 
-    def assert_status(self, expected: int, runs: list[object], **kwargs: object) -> None:
-        self.assertEqual(self.check(runs, **kwargs)[0], expected)  # type: ignore[arg-type]
-    def test_fresh_success_is_healthy(self) -> None:
-        self.assert_status(HEALTH.HEALTHY, [run()])
-    def test_active_run_requires_a_recent_completed_success(self) -> None:
-        for status in HEALTH.ACTIVE_STATUSES:
+    def test_active_needs_a_recent_completed_success(self):
+        self.assertEqual(self.check([run()], age=3600)[0], health.HEALTHY)
+        for status in ("queued", "in_progress", "pending", "requested", "waiting"):
+            active = run(id=2, status=status, conclusion=None)
             with self.subTest(status=status):
-                self.assert_status(HEALTH.HEALTHY, [run(run_id=2, status=status, conclusion=None), run(run_id=1)])
-                self.assert_status(HEALTH.UNHEALTHY, [run(status=status, conclusion=None)])
+                self.assertEqual(self.check([active, run()])[0], health.HEALTHY)
+                self.assertEqual(self.check([active])[0], health.UNHEALTHY)
+                self.assertEqual(self.check([active], age=60)[0], health.UNHEALTHY)
+                self.assertEqual(self.check([run(), active], age=60)[0], health.UNHEALTHY)
 
-    def test_old_schedule_is_stale(self) -> None:
-        self.assert_status(HEALTH.STALE, [run(conclusion="failure")], max_age=60)
+    def test_latest_exact_natural_schedule_wins(self):
+        self.assertEqual(self.check([], state="disabled_inactivity")[0], health.UNHEALTHY)
+        ignored = [run(event="workflow_dispatch"), run(display_title=TITLE + " ")]
+        self.assertEqual(self.check(ignored, title=TITLE, dispatches=[])[0], health.STALE)
+        failed = run(conclusion="failure")
+        old = run(id=2, created_at="2026-10-29T09:00:00Z")
+        self.assertEqual(self.check([old, failed], jobs=[job(conclusion="failure")])[0], health.TARGET_FAILED)
 
-    def test_old_active_schedule_fails_without_replay(self) -> None:
-        for status in HEALTH.ACTIVE_STATUSES:
-            with self.subTest(status=status):
-                payload = run(status=status, conclusion=None, created_at="2026-10-29T11:58:00Z")
-                self.assert_status(HEALTH.UNHEALTHY, [payload], max_age=60)
+    def test_recovery_once_since_last_schedule_or_first_run(self):
+        manual = run(id=3, event="workflow_dispatch", display_title="Manual maintenance")
+        for runs in ([], [run()]):
+            self.assertEqual(self.check(runs, age=60, dispatches=[])[0], health.STALE)
+            for state in ("failure", "success", "cancelled"):
+                status, message = self.check(runs, age=60, dispatches=[manual | {"conclusion": state}])
+                self.assertEqual(status, health.UNHEALTHY)
+                self.assertIn("already dispatched", message)
+        ignored = [manual | {"head_branch": "dev"}, manual | {"event": "push"},
+                   manual | {"created_at": "2026-10-29T10:59:59Z"}]
+        self.assertEqual(self.check([run()], age=60, dispatches=ignored)[0], health.STALE)
+        with self.assertRaises(health.HealthError):
+            self.check([], dispatches=[manual | {"created_at": "bad"}])
 
-    def test_active_run_cannot_mask_an_old_success(self) -> None:
-        payload = [run(run_id=2, status="in_progress", conclusion=None), run(run_id=1, created_at="2026-10-29T09:00:00Z")]
-        self.assert_status(HEALTH.UNHEALTHY, payload, max_age=7200)
+    def test_unproven_outcomes_neither_suppress_nor_recover(self):
+        for age in (60, 7200):
+            for conclusion, opposite in (("failure", "success"), ("success", "failure")):
+                for jobs in ([], [job("other")], [job(), job()], [job(status="queued")],
+                             [job(conclusion="skipped")], [job(conclusion="cancelled")],
+                             [job(conclusion="unknown")], [job(conclusion=opposite)]):
+                    with self.subTest(age=age, conclusion=conclusion, jobs=jobs):
+                        status, _ = self.check([run(conclusion=conclusion)], age=age, jobs=jobs)
+                        self.assertEqual(status, health.UNHEALTHY)
+            for conclusion in ("cancelled", "skipped", "timed_out"):
+                self.assertEqual(self.check([run(conclusion=conclusion)], age=age)[0], health.UNHEALTHY)
 
-    def test_disabled_workflow_is_unhealthy(self) -> None:
-        self.assert_status(HEALTH.UNHEALTHY, [run()], state="disabled_inactivity")
+    def test_dependency_schedule_requires_all_jobs_and_notified_failures(self):
+        names = ("check", "production_audit", "fly_operation")
+        success = [job(name) for name in names]
+        notify = job("notify_failure")
+        workflow = "dependency_updates.yml"
+        self.assertEqual(self.check([run()], jobs=success, workflow=workflow)[0], health.HEALTHY)
+        for name in names:
+            others = [item for item in success if item["name"] != name]
+            self.assertEqual(self.check([run()], jobs=others, workflow=workflow)[0], health.UNHEALTHY)
+            failed = others + [job(name, "failure")]
+            for notice, expected in (([], 1), ([job("notify_failure", "failure")], 1), ([notify], 4),
+                                     ([job("notify_failure", "skipped")], 1), ([notify, notify], 1)):
+                status, _ = self.check([run(conclusion="failure")], jobs=failed + notice, workflow=workflow)
+                self.assertEqual(status, expected)
 
-    def test_manual_or_wrong_title_cannot_prove_schedule_liveness(self) -> None:
-        self.assert_status(HEALTH.STALE, [run(event="workflow_dispatch")])
-        self.assert_status(HEALTH.STALE, [run(title="Nightly cleanup")], title="Dependency watchdog")
+    def test_build_and_cleanup_failures_have_separate_reporting(self):
+        success, failure, skipped = "success", "failure", "skipped"
+        valid = {
+            (success, success, success): success,
+            (success, success, skipped): success,
+            (success, skipped, skipped): success,
+            (failure, skipped, skipped): failure,
+            (success, failure, skipped): failure,
+            (success, success, failure): failure,
+        }
+        options = dict(workflow="build_and_deploy.yml", name="rebuild_check")
+        for states in product((success, failure, skipped), repeat=3):
+            jobs = [job(name, state) for name, state in zip(("rebuild_check", "build", "deploy"), states)]
+            for conclusion, code in ((success, health.HEALTHY), (failure, health.TARGET_FAILED)):
+                expected = code if valid.get(states) == conclusion else health.UNHEALTHY
+                status, _ = self.check([run(conclusion=conclusion)], jobs=jobs, **options)
+                self.assertEqual(status, expected, (states, conclusion))
+        for jobs in ([job("rebuild_check")], [job("rebuild_check"), job("deploy", failure)]):
+            self.assertEqual(self.check([run(conclusion=failure)], jobs=jobs, age=60, **options)[0], health.UNHEALTHY)
+        options = dict(jobs=[job("cleanup", failure)], workflow="ghcr_cleanup.yml", name="cleanup")
+        self.assertEqual(self.check([run(conclusion=failure)], **options)[0], health.TARGET_FAILED)
+        stale = self.check([run(conclusion=failure)], **options, age=60, dispatches=[])
+        self.assertEqual(stale[0], health.STALE)
 
-    def test_latest_failure_does_not_fall_back_to_old_success(self) -> None:
-        failure, old_success = run(run_id=2, conclusion="failure"), run(run_id=1, created_at="2026-10-29T10:00:00Z")
-        self.assert_status(HEALTH.TARGET_FAILED, [old_success, failure])
+    def test_malformed_responses_fail_closed(self):
+        for invalid in ("bad", run(id=True), run(id=0), run(status="mystery"), run(status=[]),
+                        run(conclusion=None), run(status="queued"), run(created_at="yesterday"),
+                        run(created_at="2026-10-29T13:00:00Z"), run(event=None), run(display_title=1)):
+            with self.subTest(invalid=invalid), self.assertRaises(health.HealthError):
+                self.check([invalid])
+        for options in ({"jobs": "bad"}, {"jobs": [None]}, {"state": {}}, {"title": 1}, {"title": ""}):
+            with self.assertRaises(health.HealthError):
+                self.check([run()], **options)
+        for runs in ([run(), run()], "bad", [run(head_branch="dev")], [run(head_branch=None)]):
+            with self.assertRaises(health.HealthError):
+                self.check(runs)
 
-    def test_expected_job_must_complete_successfully(self) -> None:
-        for payload in (
-            jobs(name="other"),
-            jobs(status="queued", conclusion=""),
-            jobs(conclusion="skipped"),
-        ):
-            with self.subTest(payload=payload):
-                self.assert_status(HEALTH.TARGET_FAILED, [run()], job_payload=payload)
-        with self.assertRaises(HEALTH.HealthError):
-            self.check([run()], job_payload={"jobs": "invalid"})
-        with mock.patch.object(HEALTH, "check_workflow", return_value=(HEALTH.TARGET_FAILED, "failed")):
-            self.assertEqual(HEALTH.TARGET_FAILED, HEALTH.main(["--workflow", "workflow.yml", "--job", "check", "--max-age", "1", "--repository", "owner/repository"]))
+    def test_api_errors_do_not_leak_command_output(self):
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="sensitive diagnostic")
+        with mock.patch.object(health.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(health.HealthError, "request failed$"):
+                health.gh_api(TARGET)
+        with mock.patch.object(health.subprocess, "run", side_effect=subprocess.TimeoutExpired([], 20)):
+            with self.assertRaisesRegex(health.HealthError, "could not complete"):
+                health.gh_api(TARGET)
 
-    def test_malformed_responses_fail_closed(self) -> None:
-        cases = (
-            [run(), "invalid"],
-            [run(created_at="yesterday")],
-            [run(created_at="2026-10-29T13:00:00Z")],
-            [run(status="mystery", conclusion=None)],
-            [run(conclusion=None)],
-            [run(run_id=0)],
-            [run(run_id=True)],
-        )
-        for payload in cases:
-            with self.subTest(payload=payload), self.assertRaises(HEALTH.HealthError):
-                self.check(payload)
-        with self.assertRaises(HEALTH.HealthError):
-            HEALTH.matching_runs({"workflow_runs": "invalid"}, None)
-        with self.assertRaises(HEALTH.HealthError):
-            self.check([run()], state={"state": 1})
-        with self.assertRaises(HEALTH.HealthError): self.check([run()], title=1)  # type: ignore[arg-type]
-        with self.assertRaises(HEALTH.HealthError): self.check([run()], title="")
-        with self.assertRaises(HEALTH.HealthError):
-            HEALTH.check_workflow("owner/repository", "workflow.yml", "check", 1, now=NOW, api=lambda _endpoint: ["unexpected"])
+    def test_invalid_invocation_is_rejected(self):
+        for invalid in ({"repository": "owner"}, {"workflow": "../workflow.yml"}, {"job": ""},
+                        {"max_age_seconds": 0}, {"max_age_seconds": -1}, {"max_age_seconds": True},
+                        {"now": NOW.replace(tzinfo=None)}):
+            valid = dict(repository="owner/repository", workflow="test.yml", job="check", max_age_seconds=1)
+            with self.subTest(invalid=invalid), self.assertRaises(health.HealthError):
+                health.check_workflow(**(valid | invalid), api=self.fail)
 
-    def test_api_errors_do_not_leak_command_output(self) -> None:
-        failed = subprocess.CompletedProcess(
-            [], 1, stdout="", stderr="sensitive diagnostic"
-        )
-        with mock.patch.object(HEALTH.subprocess, "run", return_value=failed):
-            with self.assertRaisesRegex(HEALTH.HealthError, "request failed"):
-                HEALTH.gh_api("repos/owner/repository/actions/workflows")
-        timed_out = subprocess.TimeoutExpired(["gh", "api"], 30)
-        with mock.patch.object(HEALTH.subprocess, "run", side_effect=timed_out):
-            with self.assertRaisesRegex(HEALTH.HealthError, "could not complete"):
-                HEALTH.gh_api("repos/owner/repository/actions/workflows")
+    def test_cli_preserves_failure_status(self):
+        args = ["--workflow", "workflow.yml", "--job", "check", "--max-age", "1",
+                "--display-title", TITLE, "--repository", "owner/repository"]
+        with mock.patch.object(health, "check_workflow", return_value=(4, "failed")), mock.patch("sys.stderr", io.StringIO()) as errors:
+            self.assertEqual(health.main(args), 4)
+            self.assertEqual(errors.getvalue(), "failed\n")
 
-    def test_invalid_invocation_is_rejected(self) -> None:
-        cases = (
-            ("owner", "workflow.yml", "check", 1),
-            ("owner/repository", "../workflow.yml", "check", 1),
-            ("owner/repository", "workflow.yml", "", 1),
-            ("owner/repository", "workflow.yml", "check", 0),
-            ("owner/repository", "workflow.yml", "check", -1),
-            ("owner/repository", "workflow.yml", "check", True),
-        )
-        for repository, workflow, job, max_age in cases:
-            with self.subTest(repository=repository, workflow=workflow):
-                with self.assertRaises(HEALTH.HealthError):
-                    HEALTH.check_workflow(
-                        repository,
-                        workflow,
-                        job,
-                        max_age,
-                    )
+    def step(self, name, stubs, **env):
+        workflow = ROOT / ".github/workflows/ghcr_cleanup.yml"
+        step = workflow.read_text().split(f"- name: {name}\n", 1)[1].split("        run: |\n", 1)[1]
+        script = step.split("\n\n      - name:", 1)[0]
+        return subprocess.run(["/bin/bash", "-c", stubs + script], text=True, capture_output=True,
+                              env=dict(env, PATH=os.environ["PATH"], GITHUB_REPOSITORY="owner/repository"), timeout=10)
 
-        with self.assertRaises(HEALTH.HealthError):
-            HEALTH.check_workflow("owner/repository", "workflow.yml", "check", 1, now=datetime(2026, 10, 29, 12, 0))
+    def test_watchdog_checks_both_targets_even_after_failure(self):
+        stubs = """
+        timeout() {
+            echo "$2 $5"
+            case "$2 $5" in
+                gh*) return "$DISPATCH" ;;
+                'python3 build_and_deploy.yml') return "$BUILD" ;;
+                'python3 dependency_updates.yml') return "$DEPS" ;;
+            esac
+        }
+        """
+        for build, deps, dispatch, expected in ((1, 0, 0, 1), (4, 4, 0, 0), (0, 124, 0, 1),
+                                                 (3, 3, 1, 1), (3, 0, 0, 0), (0, 3, 1, 1)):
+            result = self.step("Restart stale automations", stubs, BUILD=str(build), DEPS=str(deps),
+                               DISPATCH=str(dispatch))
+            self.assertEqual(result.returncode, expected, result.stderr)
+            self.assertIn("python3 dependency_updates.yml", result.stdout)
+            self.assertEqual(result.stdout.count("gh "), (build == 3) + (deps == 3))
+
+    def test_cache_selection_validates_before_any_deletion(self):
+        stubs = """
+        date() { echo 2026-10-24T00:00:00Z; }
+        timeout() {
+            case "$*" in
+                *--method*) echo "$6" >&2 ;;
+                *actions/artifacts*) echo '{"artifacts":[]}' ;;
+                *actions/caches*) echo "$CACHES"; echo '{"actions_caches":[]}' ;;
+            esac
+        }
+        """
+        old = dict(id=1, ref="refs/heads/main", key="buildkit-old", last_accessed_at="2026-10-20T00:00:00.1Z")
+        rows = [old, old | {"id": 2, "ref": "refs/heads/dev"}, old | {"id": 3, "key": "other"}]
+        for stamp in ("2026-10-24T00:00:00Z", "2026-02-30T00:00:00Z", "", None):
+            data = json.dumps({"actions_caches": rows + [old | {"id": 4, "last_accessed_at": stamp}]})
+            result = self.step("Remove stale Actions artifacts and build caches", stubs, CACHES=data)
+            self.assertEqual(result.returncode == 0, stamp == "2026-10-24T00:00:00Z")
+            deletes = [line for line in result.stderr.splitlines() if line.startswith("repos/")]
+            self.assertEqual(deletes, [] if result.returncode else ["repos/owner/repository/actions/caches/1"])
 
 if __name__ == "__main__":
     unittest.main()

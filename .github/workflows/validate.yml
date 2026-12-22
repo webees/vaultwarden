@@ -29,11 +29,12 @@ jobs:
         with:
           # Validation never pushes.
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Shell and Python scripts
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq shellcheck
+          timeout 120 sudo apt-get update -qq
+          timeout 120 sudo apt-get install -y -qq shellcheck
           mapfile -d '' shell_files < <(find scripts -type f -name '*.sh' -print0)
           shellcheck "${shell_files[@]}"
           mapfile -d '' python_files < <(find scripts -type f -name '*.py' -print0)
@@ -79,7 +80,7 @@ jobs:
       - name: SMTP config branches
         if: github.event_name != 'push'
         run: |
-          timeout 60 docker run --rm validate:local /entrypoint.sh sh -c '
+          timeout 60 docker run --rm validate:local /entrypoint.sh sh -ec '
             test ! -s /etc/msmtprc
             echo "no SMTP settings: /etc/msmtprc left empty"'
           # The command substitution runs inside the container, not on the runner.
@@ -90,8 +91,7 @@ jobs:
             --env SMTP_FROM=from@example.com \
             --env SMTP_USERNAME=user \
             --env SMTP_PASSWORD=secret \
-            validate:local /entrypoint.sh sh -c '
-              set -e
+            validate:local /entrypoint.sh sh -ec '
               grep -qx "host smtp.example.com" /etc/msmtprc
               grep -qx "from from@example.com" /etc/msmtprc
               grep -qx "password secret" /etc/msmtprc

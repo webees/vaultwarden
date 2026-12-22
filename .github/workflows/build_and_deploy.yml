@@ -11,31 +11,21 @@ on:
       - .gitignore
       - GOAL.md
       - README.md
+      - SECURITY.md
+      - CONTRIBUTING.md
+      - .env.example
       - LICENSE
       - .github/**
       - docs/**
       - tests/**
       - scripts/ci/**
   schedule:
-    # Rebuild weekly so Alpine security fixes reach production. Avoid minute zero.
+    # Rebuild only when the published image has package upgrades.
     - cron: '23 4 * * 1'
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository }}
-  FLY_LOG_REDACT: |
-    s/fdaa:[0-9a-fA-F:]+/[redacted-fly-private-ipv6]/g
-    s/([Uu]pdating[[:space:]]+)[0-9a-fA-F]{12,}([[:space:]]+\[[^]]+\])/\1[redacted-fly-machine-id]\2/g
-    s/(([Mm]achine[[:space:]]+[Ii][Dd][[:space:]]*:[[:space:]]*|[Mm]achine[[:space:]]+[Cc]onfig[[:space:]]+for[[:space:]]+|[Ll]ease[[:space:]]+for[[:space:]]+|[Mm]achine[[:space:]]+)(img_)?)[[:alnum:]_-]{12,}/\1[redacted-fly-machine-id]/g
-    /[Mm]achine/ s/("(id|[Mm]achine[Ii][Dd])"[[:space:]]*:[[:space:]]*")[^"]+/\1[redacted-fly-machine-id]/g
-    s/(([Ii]mage[[:space:]]+[Ii][Dd][[:space:]]*:[[:space:]]*|[Ii]mage[[:space:]]+)(img_)?)[[:alnum:]_-]{12,}/\1[redacted-fly-image-id]/g
-    s/(img|app|vol|org|mach)_[[:alnum:]_-]+/[redacted-fly-id]/g
-    /^[[:space:]]*[0-9a-fA-F]{8}[[:space:]]/ s/([[:space:]])[0-9a-fA-F]{12,}([[:space:]]|$)/\1[redacted-fly-machine-host]\2/g
-
-concurrency:
-  # Share the package mutation lock with ghcr_cleanup.yml.
-  group: ghcr-registry
-  cancel-in-progress: false
 
 jobs:
   rebuild_check:
@@ -60,47 +50,24 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # A weekly build may be skipped, so recover cleanup from this preflight.
+      # The production audit owns cleanup alerts. Only scheduled checks attempt recovery.
       - name: Verify the nightly cleanup schedule
-        id: cleanup
+        if: github.event_name == 'schedule'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          set +e
-          timeout 45 python3 scripts/ci/automation_health.py \
-            --workflow ghcr_cleanup.yml \
-            --job cleanup \
-            --display-title "Nightly cleanup" \
-            --max-age 172800
-          result=$?
-          set -e
+          result=0
+          timeout 90 python3 scripts/ci/automation_health.py \
+            --workflow ghcr_cleanup.yml --job cleanup \
+            --display-title "Nightly cleanup" --max-age 172800 || result=$?
           case "$result" in
-            0) stale=false ;;
-            3)
-              echo "::warning::verified scheduled cleanup is stale; dispatching recovery"
-              stale=true
-              ;;
-            4)
-              echo "::warning::nightly cleanup latest run failed; production audit reports it"
-              stale=false
-              ;;
-            *)
-              echo "::error::could not verify the nightly cleanup schedule" >&2
-              exit "$result"
-              ;;
+            0) ;;
+            3) timeout 60 gh workflow run ghcr_cleanup.yml --repo "$GITHUB_REPOSITORY" --ref main ;;
+            4) echo "::warning::nightly cleanup latest run failed; production audit reports it" ;;
+            *) exit "$result" ;;
           esac
-          printf 'stale=%s\n' "$stale" >> "$GITHUB_OUTPUT"
-
-      - name: Recover stale nightly cleanup
-        if: steps.cleanup.outputs.stale == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          timeout 60 gh workflow run ghcr_cleanup.yml \
-            --repo "$GITHUB_REPOSITORY" --ref main
-          echo "dispatched nightly cleanup"
 
       - name: Decide whether a scheduled rebuild is needed
         id: decision
@@ -111,9 +78,9 @@ jobs:
             needed=false
             out="$(scripts/ci/dependencies.sh apk "${REGISTRY}/${IMAGE_NAME}:latest")"
             printf '%s\n' "$out"
-            count="$(printf '%s\n' "$out" | sed -n 's/^upgradable packages: //p' | tail -n 1)"
+            count="$(printf '%s\n' "$out" | sed -n 's/^upgradable packages: //p')"
             [[ "$count" =~ ^[0-9]+$ ]] || { echo "::error::published package count is missing or malformed" >&2; exit 1; }
-            if [ "$count" -ne 0 ]; then
+            if [[ "$count" =~ [1-9] ]]; then
               needed=true
             fi
             echo "published package upgrades: ${count}"
@@ -123,11 +90,17 @@ jobs:
   build:
     needs: rebuild_check
     if: needs.rebuild_check.outputs.needed == 'true'
+    # Partial multi-arch manifests must never race the GHCR sweep.
+    concurrency:
+      group: ghcr-registry
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:
       digest: ${{ steps.digest.outputs.digest }}
+      promote: ${{ steps.guard.outputs.promote }}
     permissions:
+      actions: read
       contents: read
       packages: write
 
@@ -183,6 +156,7 @@ jobs:
           echo "Timestamp tag verified: ${expected}"
 
       - name: Build and push multi-arch image
+        id: publish
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         env:
           # Build records are useful interactively, but they accumulate as tiny
@@ -201,34 +175,16 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Verify the multi-arch manifest
-        env:
-          TIMESTAMP_TAG: ${{ steps.timestamp.outputs.value }}
-        run: |
-          set -euo pipefail
-          manifest="$(timeout 120 docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}:${TIMESTAMP_TAG}" \
-            --format '{{range .Manifest.Manifests}}{{.Platform.OS}}/{{.Platform.Architecture}}{{println}}{{end}}')"
-          for platform in linux/amd64 linux/arm64; do
-            grep -Fxq "$platform" <<< "$manifest" || {
-              echo "::error::published manifest is missing ${platform}" >&2
-              exit 1
-            }
-          done
-
-      - name: Record the published amd64 digest
+      - name: Verify the published index and Linux images
         id: digest
         env:
           TIMESTAMP_TAG: ${{ steps.timestamp.outputs.value }}
+          INDEX_DIGEST: ${{ steps.publish.outputs.digest }}
         run: |
           set -euo pipefail
-          digest="$(timeout 120 docker buildx imagetools inspect "${REGISTRY}/${IMAGE_NAME}:${TIMESTAMP_TAG}" \
-            --format '{{range .Manifest.Manifests}}{{if eq .Platform.Architecture "amd64"}}{{.Digest}}{{end}}{{end}}')"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
-            echo "::error::published amd64 digest is missing or malformed" >&2
-            exit 1
-          }
-          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
-          echo "Published ${REGISTRY}/${IMAGE_NAME}:${TIMESTAMP_TAG}@${digest}"
+          record="$(scripts/ci/dependencies.sh manifest "${REGISTRY}/${IMAGE_NAME}" "$TIMESTAMP_TAG")"
+          grep -Fxq "index=$INDEX_DIGEST" <<< "$record"
+          printf '%s\n' "$record" | tee -a "$GITHUB_OUTPUT"
 
       - name: Assert no pending package upgrades
         env:
@@ -237,9 +193,10 @@ jobs:
           set -euo pipefail
           out="$(scripts/ci/dependencies.sh apk "${REGISTRY}/${IMAGE_NAME}@${DIGEST}")"
           printf '%s\n' "$out"
-          count="$(printf '%s\n' "$out" | sed -n 's/^upgradable packages: //p' | tail -n 1)"
-          if [ "${count:-1}" -ne 0 ]; then
-            echo "::error::${count:-unknown} package upgrade(s) are already available; re-run this workflow to rebuild with them"
+          count="$(printf '%s\n' "$out" | sed -n 's/^upgradable packages: //p')"
+          [[ "$count" =~ ^[0-9]+$ ]] || { echo "::error::published package count is missing or malformed" >&2; exit 1; }
+          if [[ "$count" =~ [1-9] ]]; then
+            echo "::error::${count} package upgrade(s) are already available; re-run this workflow to rebuild with them"
             exit 1
           fi
 
@@ -248,156 +205,96 @@ jobs:
           DIGEST: ${{ steps.digest.outputs.digest }}
         run: python3 tests/runtime_smoke.py "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
 
-      # Never publish `latest` before the exact index has passed every build gate.
-      - name: Promote the verified image to latest
-        if: github.ref == 'refs/heads/main'
-        env:
-          TIMESTAMP_TAG: ${{ steps.timestamp.outputs.value }}
-          AMD64_DIGEST: ${{ steps.digest.outputs.digest }}
-        run: |
-          set -euo pipefail
-          [[ "$AMD64_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || {
-            echo "::error::published amd64 digest is missing or malformed" >&2
-            exit 1
-          }
-          image="${REGISTRY}/${IMAGE_NAME}"
-          index_digest="$(timeout 120 docker buildx imagetools inspect "${image}:${TIMESTAMP_TAG}" \
-            --format '{{.Manifest.Digest}}')"
-          [[ "$index_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
-            echo "::error::verified image index digest is missing or malformed" >&2
-            exit 1
-          }
-          timeout 120 docker buildx imagetools create \
-            --tag "${image}:latest" "${image}@${index_digest}"
-          latest_index="$(timeout 120 docker buildx imagetools inspect "${image}:latest" \
-            --format '{{.Manifest.Digest}}')"
-          latest_amd64="$(timeout 120 docker buildx imagetools inspect "${image}:latest" \
-            --format '{{range .Manifest.Manifests}}{{if eq .Platform.Architecture "amd64"}}{{.Digest}}{{end}}{{end}}')"
-          if [ "$latest_index" != "$index_digest" ] || [ "$latest_amd64" != "$AMD64_DIGEST" ]; then
-            echo "::error::latest does not reference the verified image" >&2
-            exit 1
-          fi
-          echo "Promoted verified image to ${image}:latest"
-
-  deploy:
-    needs: build
-    if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      # Never let an older build overwrite a newer workflow run. Comparison uses
-      # workflow runs, not main's tip, because doc-only commits start no build.
+      # A docs-only push starts no run. A newer schedule may decide to skip the build.
       - name: Check whether a newer build has taken over
+        if: github.ref == 'refs/heads/main'
         id: guard
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          skip=false
-          if ! newest="$(timeout 30 gh api \
-            "repos/${GITHUB_REPOSITORY}/actions/workflows/build_and_deploy.yml/runs?branch=main&per_page=1" \
-            --jq '.workflow_runs[0].head_sha // empty')"; then
-            echo "::error::could not read workflow runs; refusing to deploy an unverified build" >&2
-            exit 1
+          actions="repos/$GITHUB_REPOSITORY/actions"
+          newer="$(timeout 30 gh api "$actions/workflows/build_and_deploy.yml/runs?branch=main&per_page=100" |
+            jq -er --argjson current "$GITHUB_RUN_NUMBER" --arg sha "$GITHUB_SHA" '
+              .workflow_runs as $runs |
+              if ($runs | type) != "array" or ($runs | length) != ([ $runs[].run_number ] | unique | length) or
+                any($runs[]; .head_branch != "main" or (.run_number | type != "number" or . <= 0 or floor != .) or
+                  (.event | IN("push", "workflow_dispatch", "schedule") | not) or
+                  (.id | type != "number" or . <= 0 or floor != .) or (.head_sha | test("^[0-9a-f]{40}$") | not)) or
+                ([$runs[] | select(.run_number == $current and .head_sha == $sha)] | length) != 1
+              then error("cannot establish build order on main")
+              else [$runs[] | select(.run_number > $current)] end |
+              if any(.[]; .event != "schedule") then "superseded"
+              else [.[].id | tostring] | join(" ") end')"
+          promote=true
+          if [ "$newer" = superseded ]; then
+            promote=false
+          else
+            for id in $newer; do
+              [[ "$id" =~ ^[1-9][0-9]*$ ]] || exit 1
+              built="$(timeout 30 gh api "$actions/runs/$id/jobs?per_page=100" | jq -er '
+                [.jobs[] | select(.name == "build")] as $build |
+                if (.jobs | type) != "array" or .total_count != (.jobs | length) or ($build | length) > 1
+                then error("invalid scheduled job list")
+                else ($build[0].conclusion == "success") | tostring end')"
+              if [ "$built" = true ]; then
+                promote=false
+                break
+              fi
+            done
           fi
-          if [ -z "$newest" ]; then
-            echo "::error::workflow runs returned no main commit; refusing to deploy an unverified build" >&2
-            exit 1
-          fi
-          if [ "$newest" != "${GITHUB_SHA}" ]; then
-            skip=true
-            echo "A newer build for ${newest} has taken over; skipping deploy of ${GITHUB_SHA}." >&2
-          fi
-          echo "skip=${skip}" >> "$GITHUB_OUTPUT"
+          echo "promote=$promote" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Flyctl
-        if: steps.guard.outputs.skip != 'true'
-        uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
-
-      - name: Release
-        id: release
-        if: steps.guard.outputs.skip != 'true'
+      # Never publish `latest` before the exact index has passed every build gate.
+      - name: Promote the verified image to latest
+        if: steps.guard.outputs.promote == 'true'
         env:
-          FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
-          # Keep the app name masked in this public repository.
-          FLY_APP: ${{ secrets.FLY_APP }}
+          INDEX_DIGEST: ${{ steps.digest.outputs.index }}
+          AMD64_DIGEST: ${{ steps.digest.outputs.digest }}
         run: |
           set -euo pipefail
-          : "${FLY_APP:?repository secret FLY_APP must hold the Fly app name}"
-          timeout 900 flyctl deploy --app "$FLY_APP" \
-            --image "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}" \
-            --yes 2>&1 | sed -E "$FLY_LOG_REDACT"
+          image="$REGISTRY/$IMAGE_NAME"
+          timeout 120 docker buildx imagetools create --tag "$image:latest" "$image@$INDEX_DIGEST"
+          published="$(scripts/ci/dependencies.sh manifest "$image" latest)"
+          grep -Fxq "index=$INDEX_DIGEST" <<< "$published"
+          grep -Fxq "digest=$AMD64_DIGEST" <<< "$published"
+          echo "Promoted verified image to $image:latest"
 
-      # Deploy success is not readiness: verify release, digest, machines and checks.
-      - name: Verify deployment
-        id: verify
-        if: steps.guard.outputs.skip != 'true'
+  deploy:
+    needs: build
+    if: needs.build.outputs.promote == 'true'
+    concurrency:
+      group: fly-deploy
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the deployment scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            fly.toml
+            scripts/ci/dependencies.sh
+            scripts/ci/run_fly_operation.sh
+          sparse-checkout-cone-mode: false
+
+      - name: Set up Flyctl
+        uses: superfly/flyctl-actions/setup-flyctl@ed8efb33836e8b2096c7fd3ba1c8afe303ebbff1 # 1.6
+
+      - name: Deploy and verify the published image
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           FLY_APP: ${{ secrets.FLY_APP }}
           EXPECTED_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ needs.build.outputs.digest }}
         run: |
           set -euo pipefail
-          : "${FLY_APP:?repository secret FLY_APP must hold the Fly app name}"
-          : "${EXPECTED_IMAGE:?the built image digest is missing}"
-
-          timeout_seconds="${DEPLOY_VERIFY_TIMEOUT_SECONDS:-300}"
-          poll_seconds="${DEPLOY_VERIFY_POLL_SECONDS:-5}"
-          [[ "$timeout_seconds" =~ ^[0-9]+$ ]] || {
-            echo "::error::DEPLOY_VERIFY_TIMEOUT_SECONDS must be a whole number" >&2
+          # A deployment retry can reuse build outputs from before a newer promotion.
+          published="$(scripts/ci/dependencies.sh manifest "$REGISTRY/$IMAGE_NAME" latest)"
+          if ! grep -Fxq "image=$EXPECTED_IMAGE" <<< "$published"; then
+            echo "::error::The latest amd64 image no longer matches this build. Refusing to deploy." >&2
             exit 1
-          }
-          [[ "$poll_seconds" =~ ^[1-9][0-9]*$ ]] || {
-            echo "::error::DEPLOY_VERIFY_POLL_SECONDS must be a positive whole number" >&2
-            exit 1
-          }
-
-          deadline=$((SECONDS + timeout_seconds))
-          while :; do
-            releases_json=""
-            status_json=""
-            if releases_json="$(timeout 60 flyctl releases --app "$FLY_APP" --json)" &&
-              status_json="$(timeout 60 flyctl status --app "$FLY_APP" --json)" &&
-              jq -e \
-                --arg image "$EXPECTED_IMAGE" '
-                  (if type == "array" then sort_by(.Version) | last else empty end)
-                  as $latest
-                  | ($latest != null)
-                    and ($latest.ImageRef == $image)
-                    and (($latest.Status // "" | ascii_downcase) == "complete")
-                    and ($latest.InProgress == false)
-                ' <<< "$releases_json" >/dev/null &&
-              jq -e \
-                --arg image "$EXPECTED_IMAGE" '
-                  ((.Status // "" | ascii_downcase) == "deployed")
-                  and ((.Machines | length) > 0)
-                  and all(.Machines[];
-                    ((.state // "" | ascii_downcase) == "started")
-                    and ((.host_status // "" | ascii_downcase) == "ok")
-                    and (
-                      ((.image_ref.registry // "") + "/"
-                        + (.image_ref.repository // "") + "@"
-                        + (.image_ref.digest // "")) == $image
-                    )
-                    and ((.checks | length) > 0)
-                    and all(.checks[];
-                      ((.status // "" | ascii_downcase) == "passing")
-                    )
-                  )
-                ' <<< "$status_json" >/dev/null
-            then
-              echo "deployment verified: ${EXPECTED_IMAGE}"
-              exit 0
-            fi
-
-            if [ "$SECONDS" -ge "$deadline" ]; then
-              break
-            fi
-            sleep "$poll_seconds"
-          done
-
-          echo "::error::deployment verification failed after ${timeout_seconds}s" >&2
-          exit 1
+          fi
+          OPERATION=deploy bash scripts/ci/run_fly_operation.sh
