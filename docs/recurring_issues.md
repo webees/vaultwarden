@@ -201,6 +201,9 @@ path. An installed `tests` package could hide local helpers. Run discovery with 
 
 ### Actions Cleanup
 
+`83b90b9` shared tag expiry across two workflows. Since `f42b4da`, builds request cleanup through
+`ghcr_cleanup.yml`. Keep the retention policy there unless another workflow needs to run it directly.
+
 `6f0cbaf` selected legacy build records. `b9b972d` restricted caches, but a later invalid artifact
 could still interrupt deletion after earlier entries were removed. Validate both paginated lists
 before deleting any item. Keep non-build artifacts and caches outside the main BuildKit scope.

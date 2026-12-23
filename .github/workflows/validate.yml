@@ -41,8 +41,7 @@ jobs:
           python3 -m py_compile "${python_files[@]}" tests/*.py
           python3 -IB -m unittest discover -s tests -p 'test_*.py'
 
-      # Parse every workflow, composite action and fly.toml.
-      - name: Workflow, action and fly.toml syntax
+      - name: Check GitHub YAML and fly.toml syntax
         run: |
           set -euo pipefail
           files="$(find .github -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)"
