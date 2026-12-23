@@ -180,6 +180,13 @@ The package imports in `1180192` and `0b62eb3` relied on the project root being 
 path. An installed `tests` package could hide local helpers. Run discovery with `python3 -IB` and
 `-s tests`. Resolve siblings locally and scope changes to `sys.path` to the import.
 
+### Actions Cleanup
+
+`6f0cbaf` selected legacy build records. `b9b972d` restricted caches, but a later invalid artifact
+could still interrupt deletion after earlier entries were removed. Validate both paginated lists
+before deleting any item. Keep non-build artifacts and caches outside the main BuildKit scope.
+`tests/test_automation_health.py` checks exact requests, malformed pages and failed deletions.
+
 ### Upstream Releases
 
 After `9a2b54f`, `daca082` and `20d7640`, choosing the highest visible version could still

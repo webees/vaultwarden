@@ -229,25 +229,56 @@ class AutomationHealthTest(unittest.TestCase):
             self.assertIn("python3 dependency_updates.yml", result.stdout)
             self.assertEqual(result.stdout.count("gh "), (build == 3) + (deps == 3))
 
-    def test_cache_selection_validates_before_any_deletion(self):
-        stubs = """
+    def cleanup_requests(self, artifacts, caches, *, fail="", expected=()):
+        stubs = '''
         date() { echo 2026-10-24T00:00:00Z; }
         timeout() {
             case "$*" in
-                *--method*) echo "$6" >&2 ;;
-                *actions/artifacts*) echo '{"artifacts":[]}' ;;
-                *actions/caches*) echo "$CACHES"; echo '{"actions_caches":[]}' ;;
+                *--method*) echo "$6" >&2; test "$FAIL" != delete ;;
+                *actions/artifacts*) printf '%s' "$ARTIFACTS"; test "$FAIL" != artifacts ;;
+                *actions/caches*) printf '%s' "$CACHES"; test "$FAIL" != caches ;;
+                *) exit 2 ;;
             esac
         }
-        """
-        old = dict(id=1, ref="refs/heads/main", key="buildkit-old", last_accessed_at="2026-10-20T00:00:00.1Z")
-        rows = [old, old | {"id": 2, "ref": "refs/heads/dev"}, old | {"id": 3, "key": "other"}]
-        for stamp in ("2026-10-24T00:00:00Z", "2026-02-30T00:00:00Z", "", None):
-            data = json.dumps({"actions_caches": rows + [old | {"id": 4, "last_accessed_at": stamp}]})
-            result = self.step("Remove stale Actions artifacts and build caches", stubs, CACHES=data)
-            self.assertEqual(result.returncode == 0, stamp == "2026-10-24T00:00:00Z")
-            deletes = [line for line in result.stderr.splitlines() if line.startswith("repos/")]
-            self.assertEqual(deletes, [] if result.returncode else ["repos/owner/repository/actions/caches/1"])
+        '''
+        def pages(key, rows):
+            if isinstance(rows, str):
+                return rows
+            return "\n".join(json.dumps({key: page, "total_count": len(rows)}) for page in (rows[:2], rows[2:]))
+
+        result = self.step("Remove stale Actions artifacts and build caches", stubs, FAIL=fail,
+                           ARTIFACTS=pages("artifacts", artifacts), CACHES=pages("actions_caches", caches))
+        deletes = [line for line in result.stderr.splitlines() if line.startswith("repos/")]
+        self.assertEqual(deletes, [f"repos/owner/repository/actions/{path}" for path in expected])
+        return result.returncode
+
+    def test_cleanup_executes_only_stale_build_assets(self):
+        artifacts = [dict(id=i, name=name, expired=i == 12, created_at="2026-10-28T00:00:00Z")
+                     for i, name in enumerate(("old.dockerbuild", "expired.dockerbuild", "fresh.dockerbuild", "report.zip"), 11)]
+        old = dict(id=21, ref="refs/heads/main", key="buildkit-old", last_accessed_at="2026-10-20T00:00:00.1Z")
+        rows = [old, dict(old, id=22, last_accessed_at="2026-10-28T00:00:00Z"), dict(old, id=23, key="index-buildkit-old"),
+                dict(old, id=24, key="other"), dict(old, id=25, ref="refs/heads/dev"), dict(old, id=26, last_accessed_at="2026-10-24T00:00:00Z")]
+        expected = ("artifacts/11", "artifacts/12", "artifacts/13", "caches/21", "caches/23")
+        self.assertEqual(self.cleanup_requests(artifacts, rows, expected=expected), 0)
+        self.assertEqual(self.cleanup_requests([], []), 0)
+        self.assertEqual(self.cleanup_requests([dict(artifacts[0], id=3.0)], [], expected=["artifacts/3"]), 0)
+        self.assertNotEqual(self.cleanup_requests(artifacts, rows, fail="delete", expected=expected[:1]), 0)
+
+    def test_cache_selection_validates_before_any_deletion(self):
+        artifact = dict(id=1, name="old.dockerbuild")
+        cache = dict(id=1, ref="refs/heads/main", key="buildkit-old", last_accessed_at="2026-10-20T00:00:00Z")
+        for stamp in ("2026-02-30T00:00:00Z", "", None):
+            self.assertNotEqual(self.cleanup_requests([artifact], [cache, dict(cache, id=3, last_accessed_at=stamp)]), 0)
+        for bad in ("", "{}", '{"total_count":0} {"total_count":0,"artifacts":[],"actions_caches":[]}',
+                    '{"total_count":1,"artifacts":[],"actions_caches":[]}',
+                    '{"total_count":0,"artifacts":{},"actions_caches":{}}'):
+            self.assertNotEqual(self.cleanup_requests(bad, [cache]), 0)
+            self.assertNotEqual(self.cleanup_requests([artifact], bad), 0)
+        for value in ("invalid", "3", "3 4", 0, -1, 1.5, 2**53, True, None, 1):
+            self.assertNotEqual(self.cleanup_requests([artifact, dict(artifact, id=value)], [cache]), 0)
+            self.assertNotEqual(self.cleanup_requests([artifact], [cache, dict(cache, id=value)]), 0)
+        for failure in ("artifacts", "caches"):
+            self.assertNotEqual(self.cleanup_requests([artifact], [cache], fail=failure), 0)
 
 if __name__ == "__main__":
     unittest.main()

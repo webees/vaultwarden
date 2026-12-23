@@ -440,7 +440,7 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertNotIn("group: ghcr-registry", deploy)
         self.assertIn("needs: registry_window", cleanup)
         for expected in ("actions: write", 'gh workflow run "$workflow"',
-                         "Remove stale Actions artifacts and build caches", "actions/caches/"):
+                         "Remove stale Actions artifacts and build caches", "gh api --method DELETE"):
             self.assertIn(expected, cleanup)
         preamble, jobs = cleanup.split("\njobs:\n", 1)
         nightly, watchdog = jobs.split("\n  dependency_watchdog:\n", 1)
@@ -599,36 +599,6 @@ class RepositoryHygieneTest(unittest.TestCase):
             actions.unlink(); weaken = cleanup.replace('| select((.head.ref | startswith("dependabot/")) or .head.ref == "deps/upstream")', "", 1)
             self.assertEqual(run("/bin/bash", "-c", weaken, cwd=ROOT, env=env).returncode, 0)
             self.assertIn("close 103", actions.read_text(encoding="utf-8"))
-
-    def test_cleanup_executes_only_stale_build_assets(self) -> None:
-        workflow = (ROOT / ".github/workflows/ghcr_cleanup.yml").read_text(encoding="utf-8")
-        script = workflow_step_script(workflow, "Remove stale Actions artifacts and build caches")
-        with tempfile.TemporaryDirectory() as temporary:
-            root, binary = Path(temporary), Path(temporary) / "bin"; binary.mkdir()
-            artifacts, caches, deletes = root / "artifacts.json", root / "caches.json", root / "deletes"
-            rows = ((11, "2026-10-20T00:00:00Z", False, "old.dockerbuild"), (12, "2026-10-28T00:00:00Z", True, "expired.dockerbuild"), (13, "2026-10-28T00:00:00Z", False, "fresh.dockerbuild"), (14, "2026-10-20T00:00:00Z", False, "report.zip"))
-            artifacts.write_text(json.dumps({"artifacts": [{"id": i, "created_at": at, "expired": expired, "name": name} for i, at, expired, name in rows]}), encoding="utf-8")
-            rows = ((21, "2026-10-20T00:00:00Z", "buildkit-old"), (22, "2026-10-28T00:00:00Z", "buildkit-fresh"), (23, "2026-10-20T00:00:00Z", "index-buildkit-old"), (24, "2026-10-20T00:00:00Z", "python-old"))
-            caches.write_text(json.dumps({"actions_caches": [{"id": i, "last_accessed_at": at, "key": key, "ref": "refs/heads/main"} for i, at, key in rows]}), encoding="utf-8")
-            write_executable(binary / "date", "#!/bin/sh\nprintf '2026-10-24T00:00:00Z\\n'\n")
-            write_executable(binary / "timeout", "#!/bin/sh\nshift\nexec \"$@\"\n")
-            write_executable(binary / "gh", r"""#!/bin/sh
-case "$*" in
-  *actions/artifacts?per_page=100*) cat "$ARTIFACTS_FIXTURE" ;;
-  *actions/caches?per_page=100*) cat "$CACHES_FIXTURE" ;;
-  *--method\ DELETE*actions/artifacts/*) printf 'artifact=%s\\n' "${4##*/}" >> "$DELETE_LOG" ;;
-  *--method\ DELETE*actions/caches/*) printf 'cache=%s\\n' "${4##*/}" >> "$DELETE_LOG" ;;
-  *) exit 2 ;;
-esac
-""")
-            env = os.environ | {"GITHUB_REPOSITORY": "owner/repository", "PATH": f"{binary}:{os.environ['PATH']}", "ARTIFACTS_FIXTURE": str(artifacts), "CACHES_FIXTURE": str(caches), "DELETE_LOG": str(deletes)}
-            result = run("/bin/bash", "-c", script, cwd=ROOT, env=env); self.assertEqual(result.returncode, 0, result.stderr)
-            removed = deletes.read_text(encoding="utf-8")
-            for expected in ("artifact=11", "artifact=12", "artifact=13", "cache=21", "cache=23"): self.assertIn(expected, removed)
-            for kept in ("artifact=14", "cache=22", "cache=24"): self.assertNotIn(kept, removed)
-            artifacts.write_text(json.dumps({"artifacts": [{"id": "invalid", "created_at": "2026-10-20T00:00:00Z", "expired": False, "name": "bad.dockerbuild"}]}), encoding="utf-8")
-            deletes.unlink(); self.assertNotEqual(run("/bin/bash", "-c", script, cwd=ROOT, env=env).returncode, 0)
-            self.assertFalse(deletes.exists())
 
     def test_published_manifest_and_digest_are_strict(self) -> None:
         index = "sha256:" + "b" * 64
