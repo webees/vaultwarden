@@ -50,12 +50,6 @@ jobs:
       group: ghcr-registry
       cancel-in-progress: false
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          # Cleanup never pushes.
-          persist-credentials: false
-
       - name: Remove stale Actions artifacts and build caches
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -99,12 +93,20 @@ jobs:
           remove_ids caches "$caches"
 
       - name: Cleanup GHCR
-        uses: ./.github/actions/expire_tags
+        uses: dataaxiom/ghcr-cleanup-action@d52806a0dc70b430571a37da1fde39733ffd640f # v1.2.2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          package: ${{ github.event.repository.name }}
+          packages: ${{ github.event.repository.name }}
+          use-regex: true
+          delete-tags: '^[0-9]{12}$'
+          older-than: 30 days
           delete-untagged: true
-          delete-broken: true
+          delete-ghost-images: true
+          delete-partial-images: true
+          delete-orphaned-images: true
+          validate: true
+          log-level: info
+          dry-run: false
 
   dependency_watchdog:
     if: github.event_name == 'workflow_dispatch' || github.event.schedule == '55 */2 * * *'
