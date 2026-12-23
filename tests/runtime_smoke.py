@@ -961,63 +961,64 @@ def check_status_write_failure(image: str) -> None:
     """A backup must fail closed when its monitoring marker cannot be updated."""
     script = r"""
 set -eu
-rm -rf /data/* /tmp/logs /tmp/stub
-mkdir -p /data /tmp/logs /tmp/stub
-printf 'state=unknown\nupdated_at=0\nlast_success=0\nmessage=seed\n' > /data/backup-status.txt
-chown root:root /data /data/backup-status.txt
-chmod 500 /data
-chmod 400 /data/backup-status.txt
+mkdir /tmp/logs /tmp/stub
 chown vaultwarden:vaultwarden /tmp/logs
-printf '%s\n' '#!/bin/sh' 'exit 0' > /tmp/stub/restic
-printf '%s\n' \
-    '#!/bin/sh' \
-    'case "$*" in *"PRAGMA integrity_check"*) printf "ok\n" ;; esac' \
-    'exit 0' > /tmp/stub/sqlite3
-printf '%s\n' \
-    '#!/bin/sh' \
-    'case "$*" in' \
-    '    *api.telegram.org*) printf "telegram\n" >> /tmp/logs/calls ;;' \
-    '    *health.invalid/*/fail*) printf "heartbeat\n" >> /tmp/logs/calls ;;' \
-    'esac' > /tmp/stub/curl
-chmod +x /tmp/stub/restic /tmp/stub/sqlite3 /tmp/stub/curl
-rc=0
-output="$(
-    PATH="/tmp/stub:$PATH" RESTIC_PASSWORD=selftest RESTIC_LOG_DIR=/tmp/logs \
-    TELEGRAM_BOT_TOKEN='123456:selftest' TELEGRAM_CHAT_ID='@selftest_channel' \
-    HEALTHCHECK_URL=https://health.invalid/ping /restic.sh backup 2>&1
-)" || rc=$?
-chmod 700 /data
-printf '%s\n' "$output" >/tmp/status-write.log
-[ "$rc" -eq 2 ]
-grep -Fq 'Cannot record backup start state' /tmp/status-write.log
-[ "$(grep -c '^telegram$' /tmp/logs/calls)" -eq 1 ]
-[ "$(grep -c '^heartbeat$' /tmp/logs/calls)" -eq 1 ]
-grep -Fq 'state=unknown' /data/backup-status.txt
+cat >/tmp/stub/sqlite3 <<'EOF'
+#!/bin/sh
+# The notifier may parse JSON in memory even when no vault data may be accessed.
+case "$0:$*" in */sqlite3:*:memory:*) exec /usr/bin/sqlite3 "$@" ;; esac
+touch /tmp/backend-called
+EOF
+ln /tmp/stub/sqlite3 /tmp/stub/restic
+cat >/tmp/stub/curl <<'EOF'
+#!/bin/sh
+case "$*" in
+    *api.telegram.org*)
+        echo telegram >>/tmp/logs/calls
+        printf '{"ok":true}\nHTTP_STATUS=200\n' ;;
+    *health.invalid/ping/fail) echo heartbeat >>/tmp/logs/calls ;;
+    *) echo unexpected >>/tmp/logs/calls ;;
+esac
+EOF
+chmod +x /tmp/stub/*
 
-rm -rf /data/*
-mkdir /data/backup-status.txt
-chown vaultwarden:vaultwarden /data /data/backup-status.txt
-chmod 700 /data /data/backup-status.txt
-: > /tmp/logs/calls
-rc=0
-output="$(
+expect_failure() {
+    rm -f /tmp/logs/calls
+    rc=0
     PATH="/tmp/stub:$PATH" RESTIC_PASSWORD=selftest RESTIC_LOG_DIR=/tmp/logs \
     TELEGRAM_BOT_TOKEN='123456:selftest' TELEGRAM_CHAT_ID='@selftest_channel' \
-    HEALTHCHECK_URL=https://health.invalid/ping /restic.sh backup 2>&1
-)" || rc=$?
-printf '%s\n' "$output" >/tmp/status-write.log
-[ "$rc" -eq 2 ]
-grep -Fq 'Cannot record backup start state' /tmp/status-write.log
-[ "$(grep -c '^telegram$' /tmp/logs/calls)" -eq 1 ]
-[ "$(grep -c '^heartbeat$' /tmp/logs/calls)" -eq 1 ]
-[ -d /data/backup-status.txt ]
-[ "$(find /data/backup-status.txt -maxdepth 1 -type f | wc -l | tr -d ' ')" -eq 0 ]
+    HEALTHCHECK_URL=https://health.invalid/ping /restic.sh backup >/tmp/status-write.log 2>&1 || rc=$?
+    [ "$rc" -eq 2 ]
+    grep -Fq 'Cannot record backup start state' /tmp/status-write.log
+    grep -Fq 'Telegram notification sent' /tmp/status-write.log
+    calls="$(sort /tmp/logs/calls)"
+    [ "$calls" = "$(printf 'heartbeat\ntelegram')" ]
+    [ ! -e /tmp/backend-called ]
+    entries="$(ls -A /data)"
+    [ "$entries" = backup-status.txt ]
+}
+
+marker=/data/backup-status.txt
+printf 'state=unknown\nupdated_at=0\nlast_success=0\nmessage=seed\n' >/tmp/seed
+cp /tmp/seed "$marker"
+chown root:root /data "$marker"
+chmod 500 /data
+chmod 400 "$marker"
+expect_failure
+cmp /tmp/seed "$marker"
+
+rm "$marker"
+mkdir "$marker"
+chown vaultwarden:vaultwarden /data "$marker"
+chmod 700 /data "$marker"
+expect_failure
+rmdir "$marker"
 """
     expect_shell(
         image,
         script,
         "an unwritable backup marker fails and alerts once",
-        "an unwritable backup marker is treated as a successful backup",
+        "a failed state write changed data, reached the backend or sent incorrect alerts",
     )
 
 
