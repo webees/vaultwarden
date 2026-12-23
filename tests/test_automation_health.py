@@ -184,11 +184,18 @@ class AutomationHealthTest(unittest.TestCase):
                      "bad", [run(head_branch="dev")], [run(head_branch=None)]):
             self.assertRaises(health.HealthError, self.check, runs, title=TITLE, dispatches=[])
 
-    def test_api_errors_do_not_leak_command_output(self):
-        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="sensitive diagnostic")
-        for response, reason in ((failed, "request failed$"), (subprocess.TimeoutExpired([], 20), "could not complete")):
-            with mock.patch.object(health.subprocess, "run", side_effect=[response]):
-                self.assertRaisesRegex(health.HealthError, reason, health.gh_api, ACTIONS)
+    def test_api_retries_only_timed_out_reads(self):
+        timeout = subprocess.TimeoutExpired([], 20, output=b'{"stale":true}')
+        failed = subprocess.CalledProcessError(1, [], stderr=b"sensitive diagnostic")
+        for replies, reason in (([failed], "request failed"), ([OSError()], "request failed"),
+                                ([b"invalid"], "returned invalid JSON"), ([timeout, timeout], "request could not complete")):
+            with mock.patch.object(subprocess, "check_output", side_effect=[*replies, b"{}"]) as read:
+                self.assertRaisesRegex(health.HealthError, f"^GitHub API {reason}$", health.gh_api, ACTIONS)
+                self.assertEqual(read.call_count, len(replies))
+        with mock.patch.object(subprocess, "check_output", side_effect=[timeout, b'{"fresh":true}']) as read:
+            self.assertEqual(health.gh_api(ACTIONS), {"fresh": True})
+            self.assertEqual(read.call_args_list, [mock.call(["gh", "api", ACTIONS], timeout=t, stderr=subprocess.DEVNULL)
+                                                   for t in (20, 5)])
 
     def test_invalid_invocation_is_rejected(self):
         valid = dict(repository="owner/repository", workflow="test.yml", job="check", max_age_seconds=1)
@@ -208,31 +215,26 @@ class AutomationHealthTest(unittest.TestCase):
         workflow = ROOT / ".github/workflows/ghcr_cleanup.yml"
         step = workflow.read_text().split(f"- name: {name}\n", 1)[1].split("        run: |\n", 1)[1]
         script = step.split("\n\n      - name:", 1)[0]
-        return subprocess.run(["/bin/bash", "-c", stubs + script], text=True, capture_output=True,
+        return subprocess.run(["/bin/bash", "-c", f"{stubs}\n{script}"], text=True, capture_output=True,
                               env=dict(env, PATH=os.environ["PATH"], GITHUB_REPOSITORY="owner/repository"), timeout=10)
 
     def test_watchdog_checks_both_targets_even_after_failure(self):
-        stubs = """
-        timeout() {
+        stubs = """timeout() {
             echo "$2 $5"
-            case "$2 $5" in
-                gh*) return "$DISPATCH" ;;
-                'python3 build_and_deploy.yml') return "$BUILD" ;;
-                'python3 dependency_updates.yml') return "$DEPS" ;;
-            esac
-        }
-        """
+            [[ $2 == gh ]] && return "$DISPATCH"
+            [[ $2 == python3 && $5 == build_and_deploy.yml ]] && return "$BUILD"
+            [[ $2 == python3 && $5 == dependency_updates.yml ]] && return "$DEPS"
+            exit 2
+        }"""
         for build, deps, dispatch, expected in ((1, 0, 0, 1), (4, 4, 0, 0), (0, 124, 0, 1),
                                                  (3, 3, 1, 1), (3, 0, 0, 0), (0, 3, 1, 1)):
-            result = self.step("Restart stale automations", stubs, BUILD=str(build), DEPS=str(deps),
-                               DISPATCH=str(dispatch))
+            result = self.step("Restart stale automations", stubs, BUILD=str(build), DEPS=str(deps), DISPATCH=str(dispatch))
             self.assertEqual(result.returncode, expected, result.stderr)
             self.assertIn("python3 dependency_updates.yml", result.stdout)
             self.assertEqual(result.stdout.count("gh "), (build == 3) + (deps == 3))
 
     def cleanup_requests(self, artifacts, caches, *, fail="", expected=()):
-        stubs = '''
-        date() { echo 2026-10-24T00:00:00Z; }
+        stubs = '''date() { echo 2026-10-24T00:00:00Z; }
         timeout() {
             case "$*" in
                 *--method*) echo "$6" >&2; test "$FAIL" != delete ;;
@@ -240,12 +242,10 @@ class AutomationHealthTest(unittest.TestCase):
                 *actions/caches*) printf '%s' "$CACHES"; test "$FAIL" != caches ;;
                 *) exit 2 ;;
             esac
-        }
-        '''
+        }'''
         def pages(key, rows):
-            if isinstance(rows, str):
-                return rows
-            return "\n".join(json.dumps({key: page, "total_count": len(rows)}) for page in (rows[:2], rows[2:]))
+            return rows if isinstance(rows, str) else "\n".join(
+                json.dumps({key: page, "total_count": len(rows)}) for page in (rows[:2], rows[2:]))
 
         result = self.step("Remove stale Actions artifacts and build caches", stubs, FAIL=fail,
                            ARTIFACTS=pages("artifacts", artifacts), CACHES=pages("actions_caches", caches))
