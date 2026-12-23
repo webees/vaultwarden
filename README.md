@@ -39,16 +39,16 @@ before changing the secret.
 Set the `FLY_APP` and `FLY_API_TOKEN` repository secrets. Run [Build and Deploy](.github/workflows/build_and_deploy.yml)
 on `main` for the first deployment. Its path filters determine which pushes trigger builds.
 
-The build logs list installed Alpine packages for amd64 and arm64 by image index digest. Pending
-upgrades on either platform block promotion. After the amd64 smoke test on `main`, the workflow
-promotes the timestamped index to `latest` and deploys its amd64 digest. It verifies the release,
-Machine health and deployed digest. Weekly builds require pending upgrades on amd64.
+Build logs list installed Alpine packages by image digest for each platform (amd64 and arm64).
+Pending upgrades on either platform block promotion. A failed build can still leave a timestamp tag.
+After the amd64 smoke test on `main`, the workflow promotes the index to `latest` and deploys its
+amd64 image. It checks the release, Machine health and digest. Weekly builds require pending upgrades on amd64.
 [Nightly cleanup](.github/workflows/ghcr_cleanup.yml) expires timestamp tags after 30 days.
 
 ### Image rollback
 
-Pick a known working image from the release list. Check its compatibility with the current database
-and `fly.toml` first. Redeploying an image leaves volume data and schema migrations in place.
+Choose a working release compatible with the database and `fly.toml`. Rolling back the image
+leaves volume data and migrations in place.
 
 ```bash
 fly releases --image --app "$FLY_APP" &&
@@ -82,7 +82,7 @@ On day one of each month, `verify` runs at 03:30 and `restore-test` at 04:30 (`A
 Before upload, `backup` checks `/data/db.sqlite3` and validates `/data/rsa_key.pem` with OpenSSL. It creates
 `/data/backup.bak` with SQLite `.backup` and checks the copy's integrity and Vaultwarden schema.
 Snapshots include the copy, keys and attachments. They exclude live SQLite files, `icon_cache`,
-backup status and the configured log directory. Restic checks the repository after upload, then
+backup status, the lock directory and custom logs. Restic checks the repository after upload, then
 prunes snapshots, keeping 24 hourly, 7 daily, 4 weekly, 3 monthly and 3 yearly snapshots.
 
 Keep an offline copy of `RESTIC_PASSWORD`. To rotate it, run `restic key add` before changing the secret.
