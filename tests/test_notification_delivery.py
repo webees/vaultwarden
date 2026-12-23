@@ -212,7 +212,18 @@ class SmtpSinkBindingTest(unittest.TestCase):
         self.assertTrue(client.has_extn("auth"))
         self.assertEqual(client.docmd("STARTTLS")[0], 503)
         self.assertEqual(client.docmd("DATA")[0], 503)
-        client.login("user", "test")
+        self.assertEqual(client.mail("from@example.com")[0], 530)
+        self.assertEqual(client.docmd("AUTH PLAIN")[0], 334)
+        self.assertEqual(client.docmd("invalid")[0], 535)
+        with self.assertRaises(smtplib.SMTPAuthenticationError):
+            client.login("other", "secret")
+        self.assertEqual(client.mail("from@example.com")[0], 530)
+        self.assertFalse(output.exists())
+        client.login("user", "secret")
+        self.assertEqual(client.docmd("AUTH PLAIN")[0], 503)
+        self.assertEqual(client.mail("from@example.com")[0], 250)
+        self.assertEqual(client.rset()[0], 250)
+        self.assertEqual(client.rcpt("ops@example.com")[0], 503)
         message = "To: ops@example.com\r\nSubject: alert\r\n\r\n.first"
         for invalid in (
             "missing headers",
@@ -226,17 +237,16 @@ class SmtpSinkBindingTest(unittest.TestCase):
             self.assertEqual(error.exception.smtp_code, 554)
             self.assertFalse(output.exists())
         client.sendmail("from@example.com", "ops@example.com", message)
-        with self.assertRaises(smtplib.SMTPSenderRefused):
-            client.sendmail("from@example.com", "ops@example.com", message.replace("first", "second"))
+        for command in ("MAIL FROM:<from@example.com>", "RCPT TO:<ops@example.com>", "DATA"):
+            self.assertEqual(client.docmd(command)[0], 503)
 
     def test_message_terminator_and_exact_limits_are_accepted(self) -> None:
         self.assertEqual(smtp_sink.read_message(io.BytesIO(b".\r\n")), "")
 
         line = b"x" * (smtp_sink.MAX_LINE_BYTES - 2) + b"\r\n"
-        message = smtp_sink.read_message(
-            io.BytesIO(line * (smtp_sink.MAX_MESSAGE_BYTES // len(line)) + b".\r\n")
-        )
-        self.assertEqual(message.count("\n") + 1, smtp_sink.MAX_MESSAGE_BYTES // len(line))
+        count = smtp_sink.MAX_MESSAGE_BYTES // len(line)
+        message = smtp_sink.read_message(io.BytesIO(line * count + b".\r\n"))
+        self.assertEqual(message, "\n".join([line[:-2].decode()] * count))
 
     def test_incomplete_lines_are_rejected(self) -> None:
         for reader in (io.BytesIO(b""), io.BytesIO(b"x")):

@@ -278,7 +278,10 @@ Keep documentation, CI scripts and tests in the build ignore list. Include runti
 In `7164a6c`, `notify-test` sent an empty log before its first entry. Checking mail arguments
 missed the empty body. `restic.sh:notify_rare` sends the operation label before the bounded log
 and records only the mailer's exit status. `tests/runtime_smoke.py:check_smtp_delivery` checks
-the envelope, headers and body over STARTTLS for a test and a failed verification.
+the envelope, headers and body over STARTTLS for a test and a failed maintenance task.
+
+The sink in `be5aca2` accepted mail even when the client omitted authentication. Require the
+synthetic identity after TLS. `SmtpSinkBindingTest` checks rejection, retry and envelope reset.
 
 Run `40983432496` corrupted JSON by masking an identifier before parsing. Require HTTP 200 and a
 true top-level boolean on the raw response. Never print a raw response. Test malformed and nested
