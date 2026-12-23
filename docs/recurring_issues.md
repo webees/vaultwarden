@@ -92,8 +92,10 @@ Authority: `scripts/container/restic.sh:repository_access`, `write_status` and `
 Mutation control: `tests/test_recurring_gate.py:test_repository_access_recovers_only_from_explicit_lock`
 and `tests/test_recurring_gate.py:test_state_write_mutation_allows_previous_marker_loss`.
 
-Regression gate: simulate failed writes, concurrent operations, lock contention, stale markers,
-failed prune and restart loops. Check the shared lock and reject mixed or duplicate status fields.
+Regression gate: a failed start marker must leave the old state intact, skip the database and
+repository, and alert once per configured channel. `tests/runtime_smoke.py:check_status_write_failure`
+extends the write failures from `644f4d9`. Test lock contention, stale or duplicate fields, failed
+prune and restart loops separately.
 
 ## Runtime Harness Lifecycle
 
