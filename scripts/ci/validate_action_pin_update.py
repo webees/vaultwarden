@@ -9,10 +9,7 @@ import re
 import sys
 from typing import Any, Iterator, Sequence
 
-FILENAME = r"[^/\\\x00-\x1f]+"
-ALLOWED_PATH = re.compile(
-    rf"\.github/(?:workflows/{FILENAME}|actions/(?!\.\.?/){FILENAME}/action)\.ya?ml"
-)
+ALLOWED_PATH = re.compile(r"\.github/workflows/[^/\\\x00-\x1f]+\.ya?ml")
 USES_LINE = re.compile(
     r"[+-](?P<indent>\s*(?:-\s+)?)uses:\s*"
     r"(?P<action>[A-Za-z0-9][A-Za-z0-9_.-]*(?:/[A-Za-z0-9_.-]+)+)"

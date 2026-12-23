@@ -18,7 +18,7 @@ with mock.patch.object(sys, "path", [str(SCRIPT.parent), *sys.path]):
     import validate_action_pin_update as validator
 
 WORKFLOW = ".github/workflows/validate.yml"
-COMPOSITE = ".github/actions/expire_tags/action.yml"
+CLEANUP = ".github/workflows/ghcr_cleanup.yml"
 ACTION = "actions/checkout"
 OLD = "a" * 40
 NEW = "b" * 40
@@ -41,13 +41,13 @@ class ActionPinUpdateTest(unittest.TestCase):
 
     def test_accepts_same_action_sha_and_comment_update(self) -> None:
         nested = PIN_PATCH.replace(ACTION, "owner/repo/.github/actions/build")
-        self.assertEqual(validator.validate([file_entry(), file_entry(COMPOSITE, patch=nested)]), [])
+        self.assertEqual(validator.validate([file_entry(), file_entry(CLEANUP, patch=nested)]), [])
 
     def test_patch_matches_each_supplied_github_count(self) -> None:
         counts = {"additions": 1, "deletions": 1, "changes": 2}
         both = PIN_PATCH + "\n" + PIN_PATCH.replace("10,1", "20,1")
         full = file_entry(patch=both, additions=2, deletions=2, changes=4)
-        self.assertEqual(validator.validate([full, file_entry(COMPOSITE, **counts)]), [])
+        self.assertEqual(validator.validate([full, file_entry(CLEANUP, **counts)]), [])
         errors = validator.validate([{**full, "patch": PIN_PATCH}])
         self.assertEqual(errors, [f"{WORKFLOW}: patch does not match GitHub {key}" for key in counts])
         for field, expected in counts.items():
@@ -123,7 +123,7 @@ class ActionPinUpdateTest(unittest.TestCase):
     def test_rejects_unapproved_paths_and_non_modified_files(self) -> None:
         for name in (
             ".github/dependabot.yml", "scripts/run.sh", r".github/workflows/..\bad.yml",
-            ".github/actions/./action.yml", ".github/actions/../action.yml",
+            ".github/actions/local/action.yml", ".github/workflows/sub/action.yml", ".github/workflows/../action.yml",
         ):
             with self.subTest(name=name):
                 self.assertEqual(validator.validate([file_entry(name)]), [f"unexpected path: {name!r}"])
@@ -156,7 +156,7 @@ class ActionPinUpdateTest(unittest.TestCase):
                 [sys.executable, "-B", str(SCRIPT)], input=payload, text=True, capture_output=True, timeout=10
             )
 
-        pages = [[file_entry()], [file_entry(COMPOSITE)]]
+        pages = [[file_entry()], [file_entry(CLEANUP)]]
         for count in (1, 2):
             with self.subTest(pages=count):
                 valid = run(json.dumps(pages[:count]))
