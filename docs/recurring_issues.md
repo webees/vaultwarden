@@ -180,11 +180,20 @@ The package imports in `1180192` and `0b62eb3` relied on the project root being 
 path. An installed `tests` package could hide local helpers. Run discovery with `python3 -IB` and
 `-s tests`. Resolve siblings locally and scope changes to `sys.path` to the import.
 
+### Upstream Releases
+
+After `9a2b54f`, `daca082` and `20d7640`, choosing the highest visible version could still
+accept incomplete results or roll back Supercronic. The `base` and `tools` commands in
+`scripts/ci/dependencies.sh` check all pages and reject downgrades. If either binary changes
+under the same Supercronic tag, verify its origin before updating the checksum in a reviewed PR.
+`DependencyResolverTest` covers pagination, changed assets and version selection.
+
 ### Published Package Probe
 
 After `f64c7ef`, `7854f9f` dropped the failure check. Even after `88f262e`, an empty stream could
 look like zero updates. `scripts/ci/dependencies.sh apk` requires both Alpine indexes (`main` and
-`community`), a complete version table and a successful exit. Build decisions read `--count`.
+`community`), a complete version table and a successful exit. A failed probe stops the job.
+Skip the published image on `workflow_run` to avoid a rebuild loop. Build decisions read `--count`.
 `tests/test_repository_contracts.py` covers truncated results. `tests/runtime_smoke.py` exercises
 a failed refresh and a missing repository list in isolated containers.
 

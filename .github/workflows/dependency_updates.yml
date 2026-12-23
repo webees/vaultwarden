@@ -104,10 +104,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: scripts/ci/dependencies.sh tools
 
-      - name: Compare the Dockerfile pins
-        id: compare
+      - name: Update the Dockerfile pins
+        id: pins
         run: |
-          scripts/ci/dependencies.sh compare \
+          scripts/ci/dependencies.sh apply \
             VAULTWARDEN_VERSION="${{ steps.base.outputs.version }}" \
             VAULTWARDEN_DIGEST="${{ steps.base.outputs.digest }}" \
             SUPERCRONIC_VERSION="${{ steps.tools.outputs.supercronic_version }}" \
@@ -122,9 +122,9 @@ jobs:
         id: changed
         run: |
           set -euo pipefail
-          compare='${{ steps.compare.outputs.changed }}'
+          pins='${{ steps.pins.outputs.changed }}'
           cloudflare='${{ steps.cloudflare.outputs.changed }}'
-          case "$compare:$cloudflare" in
+          case "$pins:$cloudflare" in
             true:true|true:false|false:true) echo "changed=true" >> "$GITHUB_OUTPUT" ;;
             false:false) echo "changed=false" >> "$GITHUB_OUTPUT" ;;
             *) echo "invalid dependency comparison result" >&2; exit 1 ;;
@@ -136,33 +136,8 @@ jobs:
 
       - name: Compare packages in the published image
         id: published-apk
-        if: >-
-          success() &&
-          github.event_name != 'workflow_run'
-        continue-on-error: true
+        if: github.event_name != 'workflow_run'
         run: scripts/ci/dependencies.sh apk "${REGISTRY}/${IMAGE_NAME}:latest"
-
-      - name: Validate the published package probe
-        if: success() && github.event_name != 'workflow_run'
-        env:
-          PUBLISHED_APK_OUTCOME: ${{ steps.published-apk.outcome }}
-        run: |
-          set -euo pipefail
-          if [ "$PUBLISHED_APK_OUTCOME" != "success" ]; then
-            echo "::error::could not inspect packages in the latest published image" >&2
-            exit 1
-          fi
-
-      # The required validate job builds the PR image and runs the Caddy and runtime checks.
-      - name: Update the Dockerfile pins
-        if: steps.compare.outputs.changed == 'true'
-        run: |
-          scripts/ci/dependencies.sh apply \
-            VAULTWARDEN_VERSION="${{ steps.base.outputs.version }}" \
-            VAULTWARDEN_DIGEST="${{ steps.base.outputs.digest }}" \
-            SUPERCRONIC_VERSION="${{ steps.tools.outputs.supercronic_version }}" \
-            SUPERCRONIC_SHA256_amd64="${{ steps.tools.outputs.supercronic_sha_amd64 }}" \
-            SUPERCRONIC_SHA256_arm64="${{ steps.tools.outputs.supercronic_sha_arm64 }}"
 
       - name: Open the dependency PR
         id: pr

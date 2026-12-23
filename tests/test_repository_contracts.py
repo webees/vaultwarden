@@ -120,13 +120,13 @@ class DependencyResolverTest(unittest.TestCase):
         self._git("init", "-q")
         self._git("add", ".")
         result = self._deps("compare", "VAULTWARDEN_VERSION=1.0.0", "SUPERCRONIC_VERSION=v2.0.0", check=True)
-        self.assertIn("ok   VAULTWARDEN_VERSION", result.stdout)
-        self.assertIn("diff SUPERCRONIC_VERSION: v1.0.0 -> v2.0.0", result.stdout)
-        self.assertIn("changed=true", self.output.read_text(encoding="utf-8"))
+        self.assertEqual(result.stdout.splitlines(), ["ok   VAULTWARDEN_VERSION", "diff SUPERCRONIC_VERSION: v1.0.0 -> v2.0.0"])
+        self.assertEqual(self.output.read_text(), "changed=true\n")
 
         before = (self.repo / "Dockerfile").read_bytes()
         for pair, message in (
             ("UNKNOWN=value", "not declared"),
+            ("SUPERCRONIC_VERSION=v8.0.0", "duplicate"),
             ("VAULTWARDEN_VERSION=", "empty value"),
             ("VAULTWARDEN_VERSION=1.2.3&touch", "invalid value"),
             ("bad-name=value", "valid pin name"),
@@ -138,98 +138,102 @@ class DependencyResolverTest(unittest.TestCase):
                 self.assertEqual((self.repo / "Dockerfile").read_bytes(), before)
 
         self._deps("apply", "SUPERCRONIC_VERSION=v2.0.0", check=True)
-        self.assertIn("ARG SUPERCRONIC_VERSION=v2.0.0", (self.repo / "Dockerfile").read_text())
+        self.assertEqual((self.repo / "Dockerfile").read_bytes(), before.replace(b"v1.0.0", b"v2.0.0"))
+        self.assertEqual(self.output.read_text().splitlines(), ["changed=true"] * 2)
         self.output.write_text("", encoding="utf-8")
-        self._git("add", "Dockerfile", "output")
+        self._git("add", "Dockerfile")
         self._deps("apply", "SUPERCRONIC_VERSION=v2.0.0", check=True)
-        self._git("diff", "--quiet")
+        self._git("diff", "--quiet", "--", "Dockerfile")
+        self.assertEqual(self.output.read_text(), "changed=false\n")
+        dockerfile = self.repo / "Dockerfile"
+        self.assertEqual(stat.S_IMODE(dockerfile.stat().st_mode), 0o644)
+        duplicate = before + b"ARG SUPERCRONIC_VERSION=\n"
+        dockerfile.write_bytes(duplicate)
+        self.assertEqual(self._deps("apply", "SUPERCRONIC_VERSION=v2.0.0").returncode, 2)
+        self.assertEqual(dockerfile.read_bytes(), duplicate)
 
     def test_base_selects_highest_semver_and_uses_its_digest(self) -> None:
-        page = json.dumps({"results": [{"name": "1.9.0-alpine"}, {"name": "latest"}, {"name": "1.10.0-alpine"}], "next": None})
-        release = json.dumps({"tag_name": "1.10.0", "draft": False, "prerelease": False})
-        self.env["FAKE_RELEASE"] = release
-        write_executable(self.bin / "gh", "#!/bin/sh\nprintf '%s\\n' \"${FAKE_RELEASE}\"\n")
-        curl = f"""#!/usr/bin/env python3
-import json, sys
-args = sys.argv[1:]
-url = args[-1]
-if 'auth.docker.io/token' in url:
-    print(json.dumps({{'token': 'token.value'}}))
-elif '-I' in args:
-    print('Docker-Content-Digest: {DIGEST}')
-elif 'hub.docker.com' in url:
-    print({page!r})
-else:
-    raise SystemExit(f'unexpected URL: {{url}}')
-"""
-        write_executable(self.bin / "curl", curl)
-        result = self._deps("base", check=True)
-        output = self.output.read_text(encoding="utf-8")
-        self.assertIn("version=1.10.0", output)
-        self.assertIn(f"digest={DIGEST}", output)
-        self.output.write_text("", encoding="utf-8")
-        self.env["FAKE_RELEASE"] = json.dumps({"tag_name": "1.10.0", "draft": False, "prerelease": True})
-        result = self._deps("base")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("not an official stable release", result.stderr)
-        self.assertEqual(self.output.read_text(encoding="utf-8"), "")
+        release = {"tag_name": "1.10.0", "draft": False, "prerelease": False}
+        write_executable(self.bin / "gh", '#!/bin/sh\n[ "$2" = repos/dani-garcia/vaultwarden/releases/tags/1.10.0 ] && echo "$RELEASE"\n')
+        write_executable(self.bin / "curl", f'''#!/bin/sh
+case "$*" in
+    *auth.docker.io/token*) echo '{{"token":"token.value"}}' ;;
+    *-I*1.10.0-alpine*) echo 'Docker-Content-Digest: {DIGEST}' ;;
+    *hub.docker.com*page=1) echo "$PAGE" ;;
+    *hub.docker.com*page=2) echo '{{"count":3,"next":null,"results":[{{"name":"1.10.0-alpine"}}]}}' ;;
+    *) exit 7 ;;
+esac
+''')
+        page = {"count": 3, "results": [{"name": "1.9.0-alpine"}, {"name": "latest"}],
+                "next": "https://hub.docker.com/v2/repositories/vaultwarden/server/tags?page=2"}
+        valid = json.dumps(release)
+        self.env.update(RELEASE=valid, PAGE=json.dumps(page))
+        self._deps("base", check=True)
+        self.assertEqual(self.output.read_text(), f"version=1.10.0\ndigest={DIGEST}\n")
+        invalid = [dict(release, **flags) for flags in ({"prerelease": True}, {"draft": True}, {"tag_name": "1.9.0"})]
+        for bad in [valid * 2, *map(json.dumps, invalid)]:
+            self.env["RELEASE"] = bad
+            self._reject("base", "not an official stable release")
+        self.env["RELEASE"] = valid
+        for bad in (dict(page, results=[]), dict(page, count=4), dict(page, next=None), {"results": page["results"]},
+                    dict(page, results=page["results"][:1] * 2), {"count": 1, "next": None, "results": [{"name": "0.99.0-alpine"}]}):
+            self.env["PAGE"] = json.dumps(bad)
+            self._reject("base", "Docker Hub")
+
+    def _reject(self, command: str, error: str) -> None:
+        self.output.write_text("")
+        result = self._deps(command)
+        self.assertEqual((result.returncode, self.output.read_text()), (1, ""), result.stderr)
+        self.assertIn(error, result.stderr)
 
     def test_tools_choose_latest_stable_release_and_hashes_both_architectures(self) -> None:
-        tag = "v2.0.0"
-        assets = [
-            {"name": f"supercronic-linux-{arch}", "digest": "sha256:" + char * 64,
-             "browser_download_url": f"https://github.com/aptible/supercronic/releases/download/{tag}/supercronic-linux-{arch}"}
-            for arch, char in (("amd64", "a"), ("arm64", "b"))
-        ]
+        def release(tag, hashes="ab", **flags):
+            url = f"https://github.com/aptible/supercronic/releases/download/{tag}/supercronic-linux-"
+            assets = [{"name": f"supercronic-linux-{arch}", "digest": "sha256:" + char * 64,
+                       "browser_download_url": url + arch} for arch, char in zip(("amd64", "arm64"), hashes)]
+            return {"tag_name": tag, "prerelease": False, "draft": False, "assets": assets, **flags}
+
         log = self.repo / "timeout-args"
         write_executable(self.bin / "timeout", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\nshift 3\nexec "$@"\n')
-        write_executable(self.bin / "gh", '#!/bin/sh\nprintf "%s\\n" "$FAKE_RELEASES"\n')
+        write_executable(self.bin / "gh", '#!/bin/sh\nprintf "%s\\n" "$RELEASES"\n')
         write_executable(self.bin / "curl", "#!/bin/sh\nexit 18\n")
-        def resolve(rows):
-            releases = [
-                {"tag_name": tag, "prerelease": False, "draft": False, "assets": rows},
-                {"tag_name": "v1.9.0", "prerelease": False, "draft": False, "assets": []},
-                {"tag_name": "v3.0.0", "prerelease": True, "draft": False, "assets": []},
-                {"tag_name": "v4.0.0", "assets": []},
-            ]
-            self.env["FAKE_RELEASES"] = json.dumps(releases)
+        latest, current = release("v1.10.0"), release("v1.0.0", "bc")
+        older = [release("v1.9.0"), release("v3.0.0", prerelease=True), {"tag_name": "v4.0.0"}]
+        for pages, version, hashes in (([older, [latest]], "v1.10.0", "ab"), ([[current]], "v1.0.0", "bc")):
+            self.env["RELEASES"] = json.dumps(pages)
             self.output.write_text("")
-            return self._deps("tools").returncode, self.output.read_text().splitlines()
-
-        self.assertEqual(resolve(assets), (0, ["supercronic_sha_amd64=" + "a" * 64,
-                                               "supercronic_sha_arm64=" + "b" * 64, "supercronic_version=" + tag]))
-        self.assertRegex(log.read_text(), r"^-k 2 30 gh api https://api\.github\.com/")
-        for bad in (assets[:1], assets * 2, [], *([assets[0], {**assets[1], **change}] for change in (
-            {"digest": None}, {"digest": "sha256:short"}, {"digest": DIGEST}, {"browser_download_url": "untrusted"},
-        ))):
-            self.assertEqual(resolve(bad), (1, []), bad)
+            self._deps("tools", check=True)
+            self.assertEqual(self.output.read_text(), f"supercronic_sha_amd64={hashes[0]*64}\n"
+                             f"supercronic_sha_arm64={hashes[1]*64}\nsupercronic_version={version}\n")
+        self.assertRegex(log.read_text(), r"^-k 2 30 gh api https://api\.github\.com/.*--paginate --slurp")
+        assets = latest["assets"]
+        changes = [{"digest": None}, {"digest": "sha256:short"}, {"digest": DIGEST}, {"browser_download_url": "untrusted"}]
+        invalid = [assets[:1], assets * 2, []] + [[assets[0], {**assets[1], **change}] for change in changes]
+        for rows in ([release("v0.99.0")], [release("v1.0.0", "ac")], [release("v1.0.0", "ba")], [latest, latest],
+                     *([dict(latest, assets=bad)] for bad in invalid)):
+            self.env["RELEASES"] = json.dumps([rows])
+            self._reject("tools", "Supercronic")
 
     def test_network_timeouts_reject_unbounded_values_before_network_calls(self) -> None:
         marker = self.repo / "network-called"
-        write_executable(self.bin / "curl", f"#!/bin/sh\nprintf called > '{marker}'\n")
-        write_executable(self.bin / "gh", f"#!/bin/sh\nprintf called > '{marker}'\n")
+        for name in ("curl", "gh"):
+            write_executable(self.bin / name, f"#!/bin/sh\nprintf called > '{marker}'\n")
         write_executable(self.bin / "timeout", "#!/bin/sh\nshift\nexec \"$@\"\n")
-        for name, value, command in (
-            ("DEPS_HTTP_TIMEOUT", "0", "base"),
-            ("DEPS_HTTP_TIMEOUT", "1.5", "base"),
-            ("DEPS_GH_TIMEOUT", "0", "tools"),
-            ("DEPS_GH_TIMEOUT", "00", "tools"),
-            ("DEPS_GH_TIMEOUT", "-1", "tools"),
-            ("DEPS_GH_TIMEOUT", "1s", "tools"),
-        ):
-            with self.subTest(name=name, value=value):
-                marker.unlink(missing_ok=True)
-                self.env[name] = value
-                result = self._deps(command)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(name, result.stderr)
-                self.assertFalse(marker.exists())
-            self.env.pop(name, None)
+        for name, command, values in (("DEPS_HTTP_TIMEOUT", "base", ["0", "1.5"]),
+                                      ("DEPS_GH_TIMEOUT", "tools", ["0", "00", "-1", "1s"])):
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    self.env[name] = value
+                    self._reject(command, name)
+                    self.assertFalse(marker.exists())
+            self.env.pop(name)
 
     def _isolate_command(self, command: str) -> Path:
         marker = self.repo / f"{command}-called"
         write_executable(self.bin / command, f"#!/bin/sh\nprintf called > '{marker}'\n")
         write_executable(self.bin / "dirname", "#!/bin/sh\nprintf 'scripts/ci\\n'\n")
+        for binary in ("awk", "jq"):
+            (self.bin / binary).symlink_to(shutil.which(binary))
         self.env["PATH"] = str(self.bin)
         return marker
 
@@ -257,15 +261,12 @@ else:
         result = self._deps("tools")
         elapsed = time.monotonic() - started
         self.assertNotEqual(result.returncode, 0)
-        self.assertLess(elapsed, 2.5)
+        self.assertTrue(0.9 <= elapsed < 2.5, elapsed)
 
     def test_gtimeout_is_an_accepted_bounded_fallback(self) -> None:
         marker = self._isolate_command("gh")
         timeout_log = self.repo / "gtimeout-args"
-        write_executable(
-            self.bin / "gtimeout",
-            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{timeout_log}'\nshift 3\nexec \"$@\"\n",
-        )
+        write_executable(self.bin / "gtimeout", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{timeout_log}"\nshift 3\nexec "$@"\n')
         result = self._deps("tools")
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(marker.exists())
@@ -334,10 +335,12 @@ else:
 
     def test_published_package_probe_script_fails_closed(self) -> None:
         workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
-        script = workflow_step_script(workflow, "Validate the published package probe")
-        self._check_step_codes(script, "PUBLISHED_APK_OUTCOME", {"failure": 1, "": 1, "success": 0})
-        mutated = script.replace('if [ "$PUBLISHED_APK_OUTCOME" != "success" ]; then', "if false; then", 1)
-        self._check_step_codes(mutated, "PUBLISHED_APK_OUTCOME", {"failure": 0})
+        step = workflow.split("      - name: Compare packages in the published image\n")[1].split("\n\n", 1)[0]
+        self.assertIn("if: github.event_name != 'workflow_run'", textwrap.dedent(step).splitlines())
+        self.assertNotIn("continue-on-error", step)
+        self.env.update(REGISTRY="registry.invalid", IMAGE_NAME="test", APK_ROWS="v [x/main]\nv [x/community]\nAPK_TABLE\nInstalled: Available:\nAPK_EOF")
+        write_executable(self.bin / "docker", '#!/bin/sh\nprintf "%s\\n" "$APK_ROWS"\nexit "$APK_EXIT"\n')
+        self._check_step_codes(step.split("run: ")[1], "APK_EXIT", {"125": 1, "0": 0})
         self.assertNotIn("steps.apk.outputs.count != '0'", workflow)
 
     def test_docker_commands_fail_closed_without_a_timeout_program(self) -> None:
@@ -492,7 +495,6 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertIn(".github/workflows/validate.yml", workflow)
         self.assertIn("reported a change but no tracked file changed", workflow)
         for expected in ("refusing unexpected dependency path", "production_audit:", "verify-production"): self.assertIn(expected, workflow)
-        self.assertIn("verify_vaultwarden_release()", (ROOT / "scripts/ci/dependencies.sh").read_text(encoding="utf-8"))
         build = (ROOT / ".github/workflows/build_and_deploy.yml").read_text(encoding="utf-8")
         self.assertIn('INDEX_DIGEST: ${{ steps.publish.outputs.digest }}', build)
         self.assertIn('grep -Fxq "index=$INDEX_DIGEST" <<< "$record"', build)
