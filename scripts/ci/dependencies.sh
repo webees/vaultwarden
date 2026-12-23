@@ -215,7 +215,7 @@ manifest() {
             | (.digest | digest) as $index
             | child("amd64") as $amd | child("arm64") as $arm
             | select(([$index, $amd, $arm] | unique | length) == 3)
-            | "index=\($index)\ndigest=\($amd)\nimage=\($image)@\($amd)"')" || fail "invalid multi-platform image: $1:$2"
+            | "index=\($index)\ndigest=\($amd)\nimage=\($image)@\($amd)\narm64_image=\($image)@\($arm)"')" || fail "invalid multi-platform image: $1:$2"
     printf '%s\n' "$record"
 }
 

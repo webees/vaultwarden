@@ -93,12 +93,9 @@ class DependencyResolverTest(unittest.TestCase):
         (self.repo / "scripts" / "ci").mkdir(parents=True)
         shutil.copy2(ROOT / "scripts/ci/dependencies.sh", self.repo / "scripts/ci/dependencies.sh")
         (self.repo / "Dockerfile").write_text(
-            "ARG VAULTWARDEN_VERSION=1.0.0\n"
-            f"ARG VAULTWARDEN_DIGEST={DIGEST}\n"
-            "ARG SUPERCRONIC_VERSION=v1.0.0\n"
-            f"ARG SUPERCRONIC_SHA256_amd64={'b' * 64}\n"
-            f"ARG SUPERCRONIC_SHA256_arm64={'c' * 64}\n",
-            encoding="utf-8",
+            f"ARG VAULTWARDEN_VERSION=1.0.0\nARG VAULTWARDEN_DIGEST={DIGEST}\n"
+            f"ARG SUPERCRONIC_VERSION=v1.0.0\nARG SUPERCRONIC_SHA256_amd64={'b' * 64}\n"
+            f"ARG SUPERCRONIC_SHA256_arm64={'c' * 64}\n", encoding="utf-8",
         )
         self.bin = self.repo / "bin"
         self.bin.mkdir()
@@ -275,8 +272,7 @@ esac
                      header + row + "truncated\nAPK_EOF", header + "bad apk row\nAPK_EOF", header + "APK_EOF\nAPK_EOF"):
             self.env.update(APK_ROWS=indexes + rows, APK_EXIT="0")
             self._reject("apk", "incomplete data", "image")
-        build = (ROOT / ".github/workflows/build_and_deploy.yml").read_text()
-        decide = workflow_step_script(build, "Decide whether a scheduled rebuild is needed")
+        decide = workflow_step_script((ROOT / ".github/workflows/build_and_deploy.yml").read_text(), "Decide whether a scheduled rebuild is needed")
         self.env["APK_ROWS"] = indexes + header + "APK_EOF"
         self._check_step_codes(decide, "APK_EXIT", {"125": 1})
         self._check_step_codes(decide, "APK_ROWS", {indexes.replace(repo, "") + header + "APK_EOF": 1 for repo in ("main", "community")})
@@ -313,15 +309,20 @@ esac
         decide = workflow_step_script(build, "Decide whether a scheduled rebuild is needed")
         self.assertIn("needs: rebuild_check", build)
         self.assertIn("needs.rebuild_check.outputs.needed == 'true'", build)
-        write_executable(self.repo / "scripts/ci/dependencies.sh", '''#!/bin/sh
-[ "$3" = --count ] && [ "$2" = "$EXPECTED_IMAGE" ] || exit 42
+        guard = '''#!/bin/sh
+expected=$EXPECTED_IMAGE
+[ "$DOCKER_DEFAULT_PLATFORM" != linux/amd64 ] || expected=$AMD64_IMAGE
+[ "$DOCKER_DEFAULT_PLATFORM" != linux/arm64 ] || expected=$ARM64_IMAGE
+'''
+        write_executable(self.repo / "scripts/ci/dependencies.sh", guard + '''[ "$3" = --count ] && [ "$2" = "$expected" ] || exit 42
 [ "$DOCKER_DEFAULT_PLATFORM" != "$STALE" ] || exit 44
 printf "%s\\n" "$COUNT"
 ''')
         invalid = {"bad": 1, "": 1, "1\n0": 1, "1\nupgradable packages: 0": 1}
-        write_executable(self.bin / "timeout", '#!/bin/sh\nprintf "%s" "$PACKAGES"\nexit "$INVENTORY_EXIT"\n')
-        self.env.update(INDEX_DIGEST=DIGEST, COUNT="0", STALE="none", INVENTORY_EXIT="0", PACKAGES="apk-tools-3.0.0-r1\n",
-                        EXPECTED_IMAGE=f"registry.invalid/test@{DIGEST}")
+        write_executable(self.bin / "timeout", guard + '[ "$9" = "$expected" ] || exit 42\nprintf "%s" "$PACKAGES"\nexit "$INVENTORY_EXIT"\n')
+        self.env.update(INDEX_DIGEST="sha256:" + "b" * 64,
+                        AMD64_IMAGE=f"registry.invalid/test@{DIGEST}", ARM64_IMAGE=f"registry.invalid/test@sha256:{'c' * 64}",
+                        COUNT="0", STALE="none", INVENTORY_EXIT="0", PACKAGES="apk-tools-3.0.0-r1\n")
         self._check_step_codes(verify, "INVENTORY_EXIT", {"125": 125})
         self._check_step_codes(verify, "PACKAGES", {"": 1, "unexpected": 1, "x-1-r0\npartial": 1, "x-1-r0\n" * 2: 1})
         self._check_step_codes(verify, "STALE", {"linux/amd64": 44, "linux/arm64": 44})
@@ -617,7 +618,7 @@ class RepositoryHygieneTest(unittest.TestCase):
                 args = ("scripts/ci/dependencies.sh", "manifest", image, "latest")
                 result = run(*args, env=env | {"MANIFEST": payload})
                 self.assertEqual(result.returncode == 0, valid, result.stderr)
-                expected = f"index={index}\ndigest={DIGEST}\nimage={image}@{DIGEST}\n"
+                expected = f"index={index}\ndigest={DIGEST}\nimage={image}@{DIGEST}\narm64_image={image}@{arm['digest']}\n"
                 self.assertEqual(result.stdout, expected if valid else "")
             payload = json.dumps({"digest": index, "manifests": [amd, arm]})
             for raw, code in (("bad", "0"), (payload, "1"), (payload + payload, "0")):
