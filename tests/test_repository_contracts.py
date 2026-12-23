@@ -587,8 +587,8 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertIn("timeout-minutes: 90", jobs.split("  dependabot_automerge:", 1)[0])
         self.assertEqual(probe(runs=[push]), (0, ""))
         self.assertEqual(probe(), (0, "waited\n" * 11 + "dispatched\n"))
-        for code, log in (probe(tip=head), probe(runs=[{}]), probe(runs=None), probe(runs=[{**push, "head_sha": head}]),
-                          probe(runs=[{**push, "head_branch": "other"}]), probe({**merged, "baseRefName": "other"})):
+        for code, log in (probe(tip=head), probe(runs=[dict(push, head_sha=head)]),
+                          probe(runs=[dict(push, head_branch="other")]), probe(dict(merged, baseRefName="other"))):
             self.assertTrue(code and "dispatched" not in log, log)
         held = {"id": 7, "event": "pull_request", "path": ".github/workflows/validate.yml", "head_sha": head,
                 "status": "completed", "conclusion": "action_required"}
@@ -598,9 +598,9 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertEqual(probe(runs=[held, started], script=release, ready=240), (0, "waited\n" * 24))
         self.assertEqual(probe(runs=[dict(held, conclusion="success")], script=release), (0, ""))
         for script, row in ((merge, dict(push, path=".github/workflows/validate.yml")), (release, held)):
-            for page in ({"workflow_runs": [row]}, dict(total_count=2, workflow_runs=[row]),
-                         dict(total_count=2, workflow_runs=[row, row]), dict(total_count=1, workflow_runs=[dict(row, id=0)]),
-                         '{"total_count":0,"workflow_runs":[]} ' * 2):
+            for page in (None, [{}], [row, row], [dict(row, id=0)], {"workflow_runs": [row]}, [row, {"id": 8}],
+                         dict(total_count=2, workflow_runs=[row]), '{"total_count":0,"workflow_runs":[]} ' * 2,
+                         [row, dict(row, id=8, head_sha="x")], [row, dict(row, id=8, event=0)], [row, dict(row, id=8, path=" ")]):
                 code, log = probe(script=script, runs=page)
                 self.assertTrue(code and "waited" not in log and "approved" not in log and "dispatched" not in log, page)
         self.assertNotEqual(probe(runs=[dict(held, status="in_progress")], script=release)[0], 0)

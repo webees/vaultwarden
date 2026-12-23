@@ -222,15 +222,18 @@ manifest() {
 # Neither approving validation nor starting a fallback build is safe on a partial page.
 workflow_run() {
     jq -ser --arg event "$1" --arg sha "$2" '
-        def valid_id: type == "number" and . > 0 and . < 9007199254740992 and floor == .;
+        def fullmatch($pattern): type == "string" and test("\\A" + $pattern + "\\z");
+        def valid_run:
+            (.id | type == "number" and . > 0 and . < 9007199254740992 and floor == .) and
+            (.event | fullmatch("[a-z][a-z0-9_]*")) and (.head_sha | fullmatch("[0-9a-f]{40}")) and
+            (.path | fullmatch("\\S(?:.*\\S)?"));
         if length != 1 then error("expected one run list") else .[0] end
         | .workflow_runs as $runs
         | if ($runs | type) != "array" or .total_count != ($runs | length)
-            or any($runs[]; .id | valid_id | not) or ($runs | unique_by(.id) | length) != .total_count
+            or any($runs[]; valid_run | not) or ($runs | unique_by(.id) | length) != .total_count
           then error("invalid or incomplete run list") else $runs end
         | if $event == "push" then
-            if any(.[]; .event != "push" or .head_sha != $sha or .head_branch != "main"
-                or (.path | type) != "string" or (.path | test("\\S") | not))
+            if any(.[]; .event != "push" or .head_sha != $sha or .head_branch != "main")
             then error("invalid push runs")
             else map(select(.path == ".github/workflows/build_and_deploy.yml")) | max_by(.id).id // "missing" end
           elif $event == "pull_request" then

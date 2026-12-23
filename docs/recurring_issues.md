@@ -241,9 +241,10 @@ Run `50995834418` turned a failed validation into multiple alerts. Stop waiting 
 required check, a closed PR or a changed head. Check both targets independently. Suppress a
 duplicate alert only when the jobs explain the failure and any required notification succeeded.
 
-At `b9b972d` a missing run count could trigger a duplicate build or approve an older validation.
-Before either action, `dependencies.sh workflow-run` requires one complete response and unique
-positive IDs. `test_dependency_merge_waits_fail_fast_only_on_required_check` exercises both paths.
+At `b9b972d` a missing count could trigger a duplicate build. At `d9ed5b1` filtering an incomplete
+record could select an older run for approval. Before filtering, `dependencies.sh workflow-run`
+requires a complete list, unique positive IDs and a valid event, commit SHA and path on every run.
+`test_dependency_merge_waits_fail_fast_only_on_required_check` covers approval and dispatch.
 
 Only scheduled runs on `main` prove liveness. At `1173cdf` a title filter hid duplicate IDs.
 At `0fece6b` it hid invalid times and states, and a newer success hid a stalled run. Check IDs,
