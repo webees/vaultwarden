@@ -218,39 +218,46 @@ jobs:
         id: guard
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        timeout-minutes: 2
+        shell: python3 -IB {0}
         run: |
-          set -euo pipefail
-          actions="repos/$GITHUB_REPOSITORY/actions"
-          newer="$(timeout 30 gh api "$actions/workflows/build_and_deploy.yml/runs?branch=main&per_page=100" |
-            jq -er --argjson current "$GITHUB_RUN_NUMBER" --arg sha "$GITHUB_SHA" '
-              .workflow_runs as $runs |
-              if ($runs | type) != "array" or ($runs | length) != ([ $runs[].run_number ] | unique | length) or
-                any($runs[]; .head_branch != "main" or (.run_number | type != "number" or . <= 0 or floor != .) or
-                  (.event | IN("push", "workflow_dispatch", "schedule") | not) or
-                  (.id | type != "number" or . <= 0 or floor != .) or (.head_sha | test("^[0-9a-f]{40}$") | not)) or
-                ([$runs[] | select(.run_number == $current and .head_sha == $sha)] | length) != 1
-              then error("cannot establish build order on main")
-              else [$runs[] | select(.run_number > $current)] end |
-              if any(.[]; .event != "schedule") then "superseded"
-              else [.[].id | tostring] | join(" ") end')"
-          promote=true
-          if [ "$newer" = superseded ]; then
-            promote=false
-          else
-            for id in $newer; do
-              [[ "$id" =~ ^[1-9][0-9]*$ ]] || exit 1
-              built="$(timeout 30 gh api "$actions/runs/$id/jobs?per_page=100" | jq -er '
-                [.jobs[] | select(.name == "build")] as $build |
-                if (.jobs | type) != "array" or .total_count != (.jobs | length) or ($build | length) > 1
-                then error("invalid scheduled job list")
-                else ($build[0].conclusion == "success") | tostring end')"
-              if [ "$built" = true ]; then
-                promote=false
-                break
-              fi
-            done
-          fi
-          echo "promote=$promote" >> "$GITHUB_OUTPUT"
+          import os, sys
+          sys.path.insert(0, "scripts/ci")
+          from automation_health import gh_api, records, require_text, verified_jobs
+
+          env = os.environ
+          actions = f"repos/{env['GITHUB_REPOSITORY']}/actions"
+          workflow = "build_and_deploy.yml"
+          page = gh_api(f"{actions}/workflows/{workflow}/runs?branch=main&per_page=100")
+          runs = records(page, "workflow_runs")
+          for field in ("id", "run_number"):
+              values = [row.get(field) for row in runs]
+              if any(type(n) is not int or n < 1 for n in values) or len(set(values)) != len(runs):
+                  sys.exit(f"Invalid or duplicate {field}")
+          for row in runs:
+              require_text(row.get("head_sha"), "build SHA", "[a-f0-9]{40}")
+              if row.get("head_branch") != "main" or row.get("event") not in ("push", "workflow_dispatch", "schedule"):
+                  sys.exit("Invalid build history on main")
+          current = int(env["GITHUB_RUN_NUMBER"])
+          expected = (current, int(env["GITHUB_RUN_ID"]), env["GITHUB_SHA"], env["GITHUB_EVENT_NAME"])
+          if expected not in {(r["run_number"], r["id"], r["head_sha"], r["event"]) for r in runs}:
+              sys.exit("Current build is missing or inconsistent")
+
+          def skipped_build(run):
+              if run.get("status") != "completed" or run.get("conclusion") != "success":
+                  sys.exit("Newer schedule has no successful result")
+              payload = gh_api(f"{actions}/runs/{run['id']}/jobs?per_page=100")
+              if not verified_jobs(payload, workflow, "rebuild_check", "success") or any(
+                  type(job.get("run_id")) is not int or job["run_id"] != run["id"]
+                  for job in payload["jobs"]
+              ):
+                  sys.exit("Inconsistent jobs for newer schedule")
+              return any(j["name"] == "build" and j["conclusion"] == "skipped" for j in payload["jobs"])
+
+          newer = [r for r in runs if r["run_number"] > current]
+          promote = all(r["event"] == "schedule" for r in newer) and all(map(skipped_build, newer))
+          with open(env["GITHUB_OUTPUT"], "a") as output:
+              print(f"promote={str(promote).lower()}", file=output)
 
       # Never publish `latest` before the exact index has passed every build gate.
       - name: Promote the verified image to latest

@@ -14,6 +14,7 @@ import shutil
 import sqlite3
 import stat
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
@@ -32,6 +33,8 @@ else:
 
 
 ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = {p.stem: p.read_text(encoding="utf-8") for p in (ROOT / ".github/workflows").glob("*.yml")}
+BUILD, UPDATES, CLEANUP = (WORKFLOWS[name] for name in ("build_and_deploy", "dependency_updates", "ghcr_cleanup"))
 DIGEST = "sha256:" + "a" * 64
 
 
@@ -272,7 +275,7 @@ esac
                      header + row + "truncated\nAPK_EOF", header + "bad apk row\nAPK_EOF", header + "APK_EOF\nAPK_EOF"):
             self.env.update(APK_ROWS=indexes + rows, APK_EXIT="0")
             self._reject("apk", "incomplete data", "image")
-        decide = workflow_step_script((ROOT / ".github/workflows/build_and_deploy.yml").read_text(), "Decide whether a scheduled rebuild is needed")
+        decide = workflow_step_script(BUILD, "Decide whether a scheduled rebuild is needed")
         self.env["APK_ROWS"] = indexes + header + "APK_EOF"
         self._check_step_codes(decide, "APK_EXIT", {"125": 1})
         self._check_step_codes(decide, "APK_ROWS", {indexes.replace(repo, "") + header + "APK_EOF": 1 for repo in ("main", "community")})
@@ -299,16 +302,14 @@ esac
                 self.assertEqual(result.returncode, code, result.stderr)
 
     def test_package_count_workflow_gates(self) -> None:
-        workflows = ROOT / ".github/workflows"
-        rebuild = workflow_step_script((workflows / "dependency_updates.yml").read_text(), "Rebuild when only Alpine packages moved")
+        rebuild = workflow_step_script(UPDATES, "Rebuild when only Alpine packages moved")
         write_executable(self.bin / "timeout", "#!/bin/sh\nexit 42\n")
         self.env.update(GITHUB_REPOSITORY="owner/repository", APK_COUNT="0")
         self._check_step_codes(rebuild, "PUBLISHED_APK_COUNT", {"bad": 2, "": 2, "0": 0, "1": 42})
-        build = (workflows / "build_and_deploy.yml").read_text()
-        verify = workflow_step_script(build, "Assert no pending package upgrades")
-        decide = workflow_step_script(build, "Decide whether a scheduled rebuild is needed")
-        self.assertIn("needs: rebuild_check", build)
-        self.assertIn("needs.rebuild_check.outputs.needed == 'true'", build)
+        verify = workflow_step_script(BUILD, "Assert no pending package upgrades")
+        decide = workflow_step_script(BUILD, "Decide whether a scheduled rebuild is needed")
+        self.assertIn("needs: rebuild_check", BUILD)
+        self.assertIn("needs.rebuild_check.outputs.needed == 'true'", BUILD)
         guard = '''#!/bin/sh
 expected=$EXPECTED_IMAGE
 [ "$DOCKER_DEFAULT_PLATFORM" != linux/amd64 ] || expected=$AMD64_IMAGE
@@ -335,14 +336,13 @@ printf "%s\\n" "$COUNT"
         self.assertEqual(self.output.read_text(), "needed=true\n")
 
     def test_published_package_probe_script_fails_closed(self) -> None:
-        workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
-        step = workflow.split("      - name: Compare packages in the published image\n")[1].split("\n\n", 1)[0]
+        step = UPDATES.split("      - name: Compare packages in the published image\n")[1].split("\n\n", 1)[0]
         self.assertIn("if: github.event_name != 'workflow_run'", textwrap.dedent(step).splitlines())
         self.assertNotIn("continue-on-error", step)
         self.env["APK_ROWS"] = "v [x/main]\nv [x/community]\nAPK_TABLE\nInstalled: Available:\nAPK_EOF"
         write_executable(self.bin / "docker", '#!/bin/sh\nprintf "%s\\n" "$APK_ROWS"\nexit "$APK_EXIT"\n')
         self._check_step_codes(step.split("run: ")[1], "APK_EXIT", {"125": 1, "0": 0})
-        self.assertNotIn("steps.apk.outputs.count != '0'", workflow)
+        self.assertNotIn("steps.apk.outputs.count != '0'", UPDATES)
 
     def test_docker_commands_fail_closed_without_a_timeout_program(self) -> None:
         marker = self._isolate_command("docker")
@@ -362,38 +362,33 @@ class RepositoryHygieneTest(unittest.TestCase):
             self.assertFalse(set(re.split(r"[._]", path.stem)) & rejected, relative)
 
     def test_dependency_auto_merge_is_bound_to_the_reviewed_head(self) -> None:
-        workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
-        self.assertEqual(merge_binding_errors(workflow), [])
-        weakened = workflow.replace(' --match-head-commit "$HEAD_SHA"', "", 1)
+        self.assertEqual(merge_binding_errors(UPDATES), [])
+        weakened = UPDATES.replace(' --match-head-commit "$HEAD_SHA"', "", 1)
         self.assertIn("reviewed head SHA", "\n".join(merge_binding_errors(weakened)))
-        self.assertIn("AUDIT_RESULT: ${{ needs.production_audit.result }}", workflow)
-        self.assertIn("<code>production_audit</code>", workflow)
+        self.assertIn("AUDIT_RESULT: ${{ needs.production_audit.result }}", UPDATES)
+        self.assertIn("<code>production_audit</code>", UPDATES)
 
     def test_workflow_gh_calls_are_bounded_and_mutation_is_detected(self) -> None:
-        workflows = {path.name: path.read_text(encoding="utf-8") for path in (ROOT / ".github/workflows").glob("*.yml")}
-        for name, workflow in workflows.items():
+        for name, workflow in WORKFLOWS.items():
             with self.subTest(workflow=name):
                 self.assertEqual(unbounded_gh_commands(workflow), [])
-        mutated = next(text for text in workflows.values() if "timeout 30 gh api" in text)
+        mutated = next(text for text in WORKFLOWS.values() if "timeout 30 gh api" in text)
         self.assertTrue(unbounded_gh_commands(mutated.replace("timeout 30 gh api", "gh api", 1)))
 
     def test_validation_isolates_python_and_keeps_cache_outside_the_repository(self) -> None:
-        workflow = (ROOT / ".github/workflows/validate.yml").read_text(encoding="utf-8")
         for setting in ('PYTHONDONTWRITEBYTECODE: "1"', "PYTHONPYCACHEPREFIX: /tmp/vaultwarden-pycache",
                         "TMPDIR: /tmp", "git status --porcelain --untracked-files=all",
                         "python3 -IB -m unittest discover -s tests -p 'test_*.py'"):
-            self.assertIn(setting, workflow)
+            self.assertIn(setting, WORKFLOWS["validate"])
 
     def test_documentation_changes_do_not_trigger_production_builds(self) -> None:
-        workflow = (ROOT / ".github/workflows/build_and_deploy.yml").read_text(encoding="utf-8"); ignore = workflow.split("    paths-ignore:\n", 1)[1].split("  schedule:\n", 1)[0]
-        entries = set(re.findall(r"^      - (\S+)$", ignore, re.MULTILINE)); required = {"README.md", "CONTRIBUTING.md", "SECURITY.md", ".env.example", "LICENSE", ".github/**", "docs/**", "tests/**", "scripts/ci/**"}
-        self.assertEqual((required <= entries, bool({"Dockerfile", "fly.toml", "config/**", "scripts/**"} & entries)), (True, False))
-        self.assertNotIn("docs/**", set(re.findall(r"^      - (\S+)$", ignore.replace("      - docs/**\n", "", 1), re.MULTILINE)))
-        self.assertNotIn("scripts/ci/**", set(re.findall(r"^      - (\S+)$", ignore.replace("      - scripts/ci/**\n", "", 1), re.MULTILINE)))
+        ignore = BUILD.split("    paths-ignore:\n", 1)[1].split("  schedule:\n", 1)[0]
+        self.assertEqual(set(re.findall(r"^      - (\S+)$", ignore, re.MULTILINE)),
+                         {"README.md", "CONTRIBUTING.md", "SECURITY.md", ".env.example", "LICENSE", "GOAL.md",
+                          ".gitignore", ".github/**", "docs/**", "tests/**", "scripts/ci/**"})
 
     def test_production_and_notification_contracts_fail_closed(self) -> None:
-        workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
-        script = workflow_step_script(workflow, "Verify production release and runtime health")
+        script = workflow_step_script(UPDATES, "Verify production release and runtime health")
         self.assertIn("OPERATION=verify-production bash scripts/ci/run_fly_operation.sh", script)
         guard = '.Status | ascii_downcase) == "complete"'
         fly = (ROOT / "scripts/ci/run_fly_operation.sh").read_text()
@@ -408,7 +403,7 @@ class RepositoryHygieneTest(unittest.TestCase):
             self.assertNotEqual(run("bash", "-c", script, env=env).returncode, 0)
             weakened = fly.replace(guard, '.Status | ascii_downcase) == "failed"', 1)
             self.assertEqual(run("bash", "-c", weakened, env=env | {"OPERATION": "verify-production"}).returncode, 0)
-            notify = workflow_step_script(workflow, "Send the failure through Telegram")
+            notify = workflow_step_script(UPDATES, "Send the failure through Telegram")
             token, chat = "123456789:token", "54321"
             write_executable(binary / "flyctl", '#!/bin/sh\ncase "$*" in *TELEGRAM_BOT_TOKEN*) printf "%s\\n" "$TELEGRAM_BOT_TOKEN" ;; *TELEGRAM_CHAT_ID*) printf "%s\\n" "$TELEGRAM_CHAT_ID" ;; *) exit 2 ;; esac\n')
             write_executable(binary / "curl", '#!/bin/sh\nprintf "%s\\nHTTP_STATUS=%s" "$CURL_BODY" "${CURL_STATUS:-200}"\nexit "${CURL_RC:-0}"\n')
@@ -429,29 +424,25 @@ class RepositoryHygieneTest(unittest.TestCase):
             self.assertEqual(run("bash", "-c", mutant, env=notify_env | {"CURL_STATUS": "503"}).returncode, 0)
 
     def test_automation_health_checks_use_fail_closed_contracts(self) -> None:
-        workflows = ROOT / ".github/workflows"
-        build = (workflows / "build_and_deploy.yml").read_text()
-        cleanup = (workflows / "ghcr_cleanup.yml").read_text()
-        dependency = (workflows / "dependency_updates.yml").read_text()
-        preflight, publisher = build.split("\n  build:\n")
+        preflight, publisher = BUILD.split("\n  build:\n")
         publish, deploy = publisher.split("\n  deploy:\n")
         self.assertNotIn("concurrency:", preflight)
         self.assertIn("group: ghcr-registry", publish)
         self.assertIn("group: fly-deploy", deploy)
         self.assertNotIn("group: ghcr-registry", deploy)
-        self.assertIn("needs: registry_window", cleanup)
+        self.assertIn("needs: registry_window", CLEANUP)
         for expected in ("actions: write", 'gh workflow run "$workflow"',
                          "Remove stale Actions artifacts and build caches", "gh api --method DELETE"):
-            self.assertIn(expected, cleanup)
-        preamble, jobs = cleanup.split("\njobs:\n", 1)
+            self.assertIn(expected, CLEANUP)
+        preamble, jobs = CLEANUP.split("\njobs:\n", 1)
         nightly, watchdog = jobs.split("\n  dependency_watchdog:\n", 1)
         self.assertNotRegex(preamble, r"(?m)^concurrency:")
         self.assertIn("      group: ghcr-registry", nightly)
         self.assertIn("      group: dependency-watchdog", watchdog)
-        self.assertEqual(dependency_watchdog_errors(cleanup), [])
+        self.assertEqual(dependency_watchdog_errors(CLEANUP), [])
         for value in ("Nightly cleanup", "55 */2", "17 3", "if: github.event_name != 'schedule'",
                       "automation_health.py", "rebuild_check 691200", "check 64800"):
-            self.assertTrue(dependency_watchdog_errors(cleanup.replace(value, "")), value)
+            self.assertTrue(dependency_watchdog_errors(CLEANUP.replace(value, "")), value)
         self.assertLess(publish.index("id: guard"), publish.index("Promote the verified image"))
         self.assertIn("if: steps.guard.outputs.promote == 'true'", publish)
         self.assertIn("promote: ${{ steps.guard.outputs.promote }}", publish)
@@ -461,7 +452,7 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertIn("scripts/ci/automation_health.py", verify)
         self.assertIn("--workflow ghcr_cleanup.yml --job cleanup", verify)
         self.assertIn('--display-title "Nightly cleanup" --max-age 172800', verify)
-        audit = workflow_step_script(dependency, "Verify scheduled automation health")
+        audit = workflow_step_script(UPDATES, "Verify scheduled automation health")
         self.assertIn('"Dependency watchdog" --max-age 64800', audit)
         self.assertIn('"Nightly cleanup" --max-age 172800', audit)
         for first, second in ((0, 0), (1, 0), (0, 4), (4, 1)):
@@ -471,41 +462,57 @@ class RepositoryHygieneTest(unittest.TestCase):
             self.assertEqual(result.returncode, int(bool(first or second)))
         self.assertNotIn("--workflow dependency_updates.yml", audit)
         self.assertNotIn("--workflow build_and_deploy.yml", audit)
-        guard = workflow_step_script(publish, "Check whether a newer build has taken over")
-        current = dict(id=1, run_number=1, event="push", head_branch="main", head_sha="a" * 40)
-        env = os.environ | dict(GITHUB_RUN_NUMBER="1", GITHUB_SHA="a" * 40, GITHUB_OUTPUT="/dev/stdout",
-                                GITHUB_REPOSITORY="owner/repo")
-        for event, outcome, expected in (("schedule", "skipped", "true"), ("schedule", "success", "false"),
-                                         ("push", None, "false"), ("invalid", None, None)):
-            newer = current | dict(id=2, run_number=2, event=event, head_sha="b" * 40)
-            env["RUNS"] = json.dumps({"workflow_runs": [newer, current]})
-            env["JOBS"] = json.dumps({"total_count": 1, "jobs": [{"name": "build", "conclusion": outcome}]})
-            stub = 'timeout() { if [[ $4 == */runs/2/jobs* ]]; then echo "$JOBS"; else echo "$RUNS"; fi; }\n'
-            result = run("bash", "-c", stub + guard, env=env)
-            self.assertEqual(result.returncode == 0, expected is not None, result.stderr)
-            self.assertEqual(result.stdout.strip(), f"promote={expected}" if expected else "")
+
+    def test_build_order_requires_complete_evidence(self) -> None:
+        guard = workflow_step_script(BUILD, "Check whether a newer build has taken over")
+        current = dict(id=11, run_number=1, event="push", head_branch="main", head_sha="a" * 40)
+        later = dict(current, id=12, run_number=2, event="schedule", status="completed", conclusion="success")
+        jobs = [dict(run_id=12, name=name, status="completed", conclusion=outcome) for name, outcome in
+                (("rebuild_check", "success"), ("build", "skipped"), ("deploy", "skipped"))]
+        temp = self.enterContext(tempfile.TemporaryDirectory())
+        write_executable(Path(temp) / "gh", '#!/bin/sh\ncase "$2" in */runs/12/jobs[?]*) echo "$JOBS" ;; */runs[?]*) echo "$RUNS" ;; *) exit 2 ;; esac\n')
+        env = dict(PATH=temp, GITHUB_RUN_ID="11", GITHUB_RUN_NUMBER="1", GITHUB_SHA="a" * 40,
+                   GITHUB_EVENT_NAME="push", GITHUB_REPOSITORY="owner/repo", GITHUB_OUTPUT="/dev/stdout")
+
+        def check(expected, rows=(later, current), tasks=jobs, count=None):
+            env["RUNS"] = json.dumps(dict(total_count=len(rows) if count is None else count, workflow_runs=rows))
+            env["JOBS"] = json.dumps(dict(total_count=len(tasks), jobs=tasks))
+            result = run(sys.executable, "-IB", "-c", guard, env=env)
+            with self.subTest(rows=rows, jobs=tasks, count=count):
+                self.assertEqual(result.returncode == 0, expected is not None, result.stderr)
+                self.assertEqual(result.stdout.strip(), f"promote={expected}" if expected else "")
+
+        check("true", [current])
+        check("true")
+        check("false", tasks=[dict(job, conclusion="success") for job in jobs])
+        for event in ("push", "workflow_dispatch"):
+            check("false", [dict(later, event=event), current])
+        for changes in (dict(event="invalid"), dict(id=11), dict(run_number=1), dict(status="queued"),
+                        dict(head_sha=""), dict(head_branch="other"), dict(conclusion="failure"), dict(run_number=0)):
+            check(None, [dict(later, **changes), current])
+        for changes in (dict(id=13), dict(id=11.0), dict(head_sha="b" * 40), dict(event="schedule")):
+            check(None, [dict(current, **changes)])
+        check(None, [current], count=2)
+        check(None, [later])
+        check(None, tasks=jobs[:1] + jobs[2:])
+        for changes in (dict(name="deploy"), dict(run_id=13), dict(run_id=12.0), dict(status="queued"), dict(conclusion="")):
+            check(None, tasks=[jobs[0], dict(jobs[1], **changes), jobs[2]])
 
     def test_merged_dependency_does_not_dispatch_a_duplicate_build(self) -> None:
-        workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
         query, dispatch = 'actions/runs?head_sha=${merge_sha}&event=push&per_page=20', "timeout 60 gh workflow run build_and_deploy.yml"
-        self.assertIn(query, workflow)
-        self.assertIn(dispatch, workflow)
-        self.assertLess(workflow.index(query), workflow.index(dispatch))
-        self.assertIn(".github/workflows/validate.yml", workflow)
-        self.assertIn("reported a change but no tracked file changed", workflow)
-        for expected in ("refusing unexpected dependency path", "production_audit:", "verify-production"): self.assertIn(expected, workflow)
-        build = (ROOT / ".github/workflows/build_and_deploy.yml").read_text(encoding="utf-8")
-        self.assertIn('INDEX_DIGEST: ${{ steps.publish.outputs.digest }}', build)
-        self.assertIn('grep -Fxq "index=$INDEX_DIGEST" <<< "$record"', build)
-        self.assertIn("DOCKER_BUILD_RECORD_UPLOAD: false", build)
-        failure_gate = "github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success'"
-        self.assertIn(failure_gate, workflow)
+        self.assertLess(UPDATES.index(query), UPDATES.index(dispatch))
+        self.assertIn(".github/workflows/validate.yml", UPDATES)
+        self.assertIn("reported a change but no tracked file changed", UPDATES)
+        for expected in ("refusing unexpected dependency path", "production_audit:", "verify-production"): self.assertIn(expected, UPDATES)
+        self.assertIn('INDEX_DIGEST: ${{ steps.publish.outputs.digest }}', BUILD)
+        self.assertIn('grep -Fxq "index=$INDEX_DIGEST" <<< "$record"', BUILD)
+        self.assertIn("DOCKER_BUILD_RECORD_UPLOAD: false", BUILD)
+        self.assertIn("github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success'", UPDATES)
 
     def test_dependency_merge_waits_fail_fast_only_on_required_check(self) -> None:
-        workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
-        merge = workflow_step_script(workflow, "Build and deploy after the merge")
-        release = workflow_step_script(workflow, "Release the held validate run")
-        self.assertIn('git push --force-with-lease="$ref:$lease"', workflow_step_script(workflow, "Open the dependency PR"))
+        merge = workflow_step_script(UPDATES, "Build and deploy after the merge")
+        release = workflow_step_script(UPDATES, "Release the held validate run")
+        self.assertIn('git push --force-with-lease="$ref:$lease"', workflow_step_script(UPDATES, "Open the dependency PR"))
         head, commit = "a" * 40, "b" * 40
         passed = {"name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS"}
         failed = {**passed, "conclusion": "FAILURE"}
@@ -546,7 +553,7 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertEqual(probe(waiting, [push], ready=35 * 60), (0, "waited\n" * 140))
         code, log = probe(waiting, ready=60 * 60)
         self.assertTrue(code and "timed out" in log and "dispatched" not in log, log)
-        group, jobs = workflow.split("concurrency:", 1)[1].split("jobs:", 1)
+        group, jobs = UPDATES.split("concurrency:", 1)[1].split("jobs:", 1)
         for key in ("conclusion != 'success'", "github.run_id", "pull_request.number", "inputs.operation != 'none'", "'check'"):
             self.assertIn(key, group)
         self.assertIn("timeout-minutes: 90", jobs.split("  dependabot_automerge:", 1)[0])
@@ -565,9 +572,7 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertEqual(probe(runs=other, script=release), (1, "waited\n" * 30 + f"validate did not appear for {head}\n"))
 
     def test_target_failure_warnings_do_not_fail_monitors(self) -> None:
-        workflows = ROOT / ".github/workflows"
-        build = (workflows / "build_and_deploy.yml").read_text()
-        probe = workflow_step_script(build, "Verify the nightly cleanup schedule")
+        probe = workflow_step_script(BUILD, "Verify the nightly cleanup schedule")
         for code in (0, 1, 3, 4, 124):
             stub = f'timeout() {{ if [[ $2 == gh ]]; then echo dispatch; else return {code}; fi; }}\n'
             result = run("bash", "-c", stub + probe, env=os.environ | {"GITHUB_REPOSITORY": "owner/repo"})
@@ -575,15 +580,13 @@ class RepositoryHygieneTest(unittest.TestCase):
             self.assertEqual(result.stdout.count("dispatch"), int(code == 3))
             if code == 4:
                 self.assertIn("production audit reports it", result.stdout)
-        cleanup = (workflows / "ghcr_cleanup.yml").read_text()
-        watchdog = workflow_step_script(cleanup, "Restart stale automations")
+        watchdog = workflow_step_script(CLEANUP, "Restart stale automations")
         result = run("bash", "-c", "timeout() { return 4; }\n" + watchdog)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout.count("its own workflow reports the root cause"), 2)
 
     def test_scheduled_automation_closes_stale_bots(self) -> None:
-        dependencies = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
-        cleanup = workflow_step_script(dependencies, "Close stale automated pull requests")
+        cleanup = workflow_step_script(UPDATES, "Close stale automated pull requests")
         with tempfile.TemporaryDirectory() as temporary:
             root, binary = Path(temporary), Path(temporary) / "bin"; binary.mkdir()
             fixture, actions = root / "pulls.json", root / "actions"
@@ -627,12 +630,10 @@ class RepositoryHygieneTest(unittest.TestCase):
                 self.assertFalse(result.stdout)
 
     def test_latest_is_promoted_only_after_runtime_verification(self) -> None:
-        workflow = (ROOT / ".github/workflows/build_and_deploy.yml").read_text()
-        self.assertNotIn("type=raw,value=latest", workflow)
+        self.assertNotIn("type=raw,value=latest", BUILD)
         steps = ("Build and push multi-arch image", "Runtime smoke test the published image", "Promote the verified image to latest")
-        self.assertLess(workflow.index(steps[0]), workflow.index(steps[1]))
-        self.assertLess(workflow.index(steps[1]), workflow.index(steps[2]))
-        promotion = workflow_step_script(workflow, steps[2])
+        self.assertTrue(BUILD.index(steps[0]) < BUILD.index(steps[1]) < BUILD.index(steps[2]))
+        promotion = workflow_step_script(BUILD, steps[2])
         checks = ('grep -Fxq "index=$INDEX_DIGEST"', 'grep -Fxq "digest=$AMD64_DIGEST"')
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out"
@@ -662,8 +663,7 @@ class RepositoryHygieneTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_deploy_requires_the_current_latest_amd64_image(self) -> None:
-        workflow = (ROOT / ".github/workflows/build_and_deploy.yml").read_text()
-        deploy = workflow.split("\n  deploy:\n")[1]
+        deploy = BUILD.split("\n  deploy:\n")[1]
         script = workflow_step_script(deploy, "Deploy and verify the published image")
         expected = IMAGE.split("@")[1]
         for amd, code, allowed in ((DIGEST, 0, False), (expected, 1, False), (expected, 0, True)):
