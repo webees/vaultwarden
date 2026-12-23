@@ -231,15 +231,16 @@ Run `50995834418` turned a failed validation into multiple alerts. Stop waiting 
 required check, a closed PR or a changed head. Check both targets independently. Suppress a
 duplicate alert only when the jobs explain the failure and any required notification succeeded.
 
-Only scheduled runs on `main` prove liveness. In `63cc687` a successful job could mask a
-contradictory one. In `1173cdf` filtering by title could hide a duplicate run ID and permit a
-retry. Check run IDs before titles and verify the whole job set, including skips. Cleanup and
-watchdog runs are mutually exclusive. Older runs lack `registry_window`.
+Only scheduled runs on `main` prove liveness. At `1173cdf` a title filter hid duplicate IDs.
+At `0fece6b` it hid invalid times and states, and a newer success hid a stalled run. Check IDs,
+times and status against the response time before filtering. Block retries and alert suppression
+if any matching run is overdue and still active. Other valid schedules keep their own deadlines.
 
-`scripts/ci/automation_health.py` allows one recovery per stale interval. Stop if more pages
-exist but no schedule matches the first 100 runs. In `b9b972d` a manual drill could consume
-the retry. Ignore only verified maintenance with the dependency check skipped. Recheck
-`tests/test_automation_health.py` when jobs, conditions or pagination change.
+At `63cc687` a successful job masked a contradictory one. Verify all jobs, including skips.
+Cleanup and watchdog are mutually exclusive. Older runs lack `registry_window`. Allow one
+recovery per stale interval. If the first 100 runs omit the target, require a complete history.
+At `b9b972d` manual drills consumed retries. Ignore only proven maintenance with the check skipped.
+Keep `scripts/ci/automation_health.py` and `tests/test_automation_health.py` in sync with workflow changes.
 
 ### Image Promotion
 
