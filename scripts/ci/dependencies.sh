@@ -35,137 +35,134 @@ bounded() {
 gh_api() { bounded GH_TIMEOUT "$GH_TIMEOUT" 2 gh api "$@"; }
 docker_bounded() { bounded DOCKER_TIMEOUT "$DOCKER_TIMEOUT" 5 docker "$@"; }
 
-pin() {
-    [[ "$1" =~ ^[A-Za-z0-9_]+$ ]] || usage_error "pin: '${1:-}' is not a valid pin name"
-    sed -n "s/^ARG $1=//p" "$DOCKERFILE" | head -n 1
-}
-
-verify_vaultwarden_release() {
-    local version="$1" metadata
-    [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-        || fail "invalid Vaultwarden release version: ${version:-missing}"
-    metadata="$(gh_api "repos/${VAULTWARDEN_REPO}/releases/tags/${version}")"
-    jq -e --arg version "$version" '
-        type == "object"
-        and .tag_name == $version
-        and .draft == false
-        and .prerelease == false
-    ' >/dev/null 2>&1 <<< "$metadata" \
-        || fail "Vaultwarden ${version} is not an official stable release"
-}
-
 validate_pin_value() {
     case "$1" in
-        VAULTWARDEN_VERSION|SUPERCRONIC_VERSION)
-            [[ "$2" =~ ^[0-9A-Za-z][0-9A-Za-z._+-]*$ ]]
-            ;;
+        VAULTWARDEN_VERSION) [[ "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ;;
+        SUPERCRONIC_VERSION) [[ "$2" =~ ^v[0-9]+(\.[0-9]+){1,2}$ ]] ;;
         VAULTWARDEN_DIGEST) [[ "$2" =~ ^sha256:[0-9a-f]{64}$ ]] ;;
-        *_SHA256_amd64|*_SHA256_arm64) [[ "$2" =~ ^[0-9a-f]{64}$ ]] ;;
+        SUPERCRONIC_SHA256_amd64|SUPERCRONIC_SHA256_arm64) [[ "$2" =~ ^[0-9a-f]{64}$ ]] ;;
         *) return 1 ;;
     esac
 }
 
-base() {
-    local page=1 next json found current candidates tag auth token digest
-    current="$(pin VAULTWARDEN_VERSION)"
-    [[ "$current" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
-        || fail "invalid VAULTWARDEN_VERSION pin: ${current:-missing}"
-    candidates="$current"$'\n'
-    next="https://hub.docker.com/v2/repositories/vaultwarden/server/tags?page_size=100&page=1"
+pin() {
+    local value
+    [[ "$1" =~ ^[A-Za-z0-9_]+$ ]] || usage_error "invalid pin name"
+    value="$(awk -v prefix="ARG $1=" 'index($0, prefix) == 1 { print substr($0, length(prefix)+1); n++ }
+        END { if (n != 1) exit 1 }' "$DOCKERFILE")" || usage_error "$1 is not declared exactly once in $DOCKERFILE"
+    validate_pin_value "$1" "$value" || usage_error "invalid $1 pin"
+    printf '%s\n' "$value"
+}
+
+tag_pages() {
+    local json next page=1 tags="https://hub.docker.com/v2/repositories/vaultwarden/server/tags"
+    next="$tags?page_size=100&page=1"
     while [ -n "$next" ]; do
         [ "$page" -le 20 ] || fail "Docker Hub tag pagination exceeded 20 pages"
-        json="$(fetch "$next")"
-        jq -e '(.results | type) == "array"' >/dev/null 2>&1 <<< "$json" \
-            || fail "malformed Docker Hub tag response on page ${page}"
-        [ "$(jq -r '.results | length' <<< "$json")" -ne 0 ] || break
-        candidates+="$(jq -r '
-            .results[].name
-            | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+-alpine$"))
-            | sub("-alpine$"; "")
-        ' <<< "$json")"$'\n'
-        next="$(jq -r '.next // empty' <<< "$json")"
+        json="$(fetch "$next" | jq -cse '
+            select(length == 1) | .[0]
+            | select(has("next") and (.next == null or (.next | type == "string" and length > 0)))
+            | {count, next, tags: (.results | arrays | select(length > 0) | map(.name))}
+        ')" || fail "malformed Docker Hub tag response on page $page"
+        printf '%s\n' "$json"
+        next="$(jq -r '.next // empty' <<< "$json")" || fail "invalid Docker Hub next page"
         case "$next" in
-            ''|https://hub.docker.com/v2/repositories/vaultwarden/server/tags\?*) ;;
-            *) fail "unexpected Docker Hub next-page URL on page ${page}" ;;
+            ''|"$tags?"*) ;;
+            *) fail "unexpected Docker Hub next-page URL on page $page" ;;
         esac
         page=$((page + 1))
     done
-    found="$(printf '%s' "$candidates" | sed '/^$/d' | sort -u \
-        | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)"
-    verify_vaultwarden_release "$found"
-    tag="${found}-alpine"
+}
 
-    auth="$(fetch 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:vaultwarden/server:pull')"
-    jq -e 'type == "object" and (.token | type == "string" and test("^[A-Za-z0-9._~+/=-]+$"))' \
-        >/dev/null 2>&1 <<< "$auth" || fail "malformed registry token"
-    token="$(jq -r .token <<< "$auth")"
-    digest="$(fetch -I -H "Authorization: Bearer ${token}" \
+base() {
+    local current version token digest
+    current="$(pin VAULTWARDEN_VERSION)"
+    version="$(tag_pages | jq -ser --arg current "$current" '
+        def semver: split(".") | map(tonumber);
+        (map(.tags) | add) as $tags
+        | select(($tags | unique | length) == ($tags | length))
+        | select(all(.[]; .count == ($tags | length)))
+        | $tags | map(select(test("^[0-9]+(\\.[0-9]+){2}-alpine\\z")) | rtrimstr("-alpine"))
+        | max_by(semver) | select(semver >= ($current | semver))
+    ')" || fail "incomplete Docker Hub tags or Vaultwarden downgrade"
+    gh_api "repos/$VAULTWARDEN_REPO/releases/tags/$version" | jq -se --arg version "$version" '
+        length == 1 and (.[0] | .tag_name == $version and .draft == false and .prerelease == false)
+    ' >/dev/null || fail "Vaultwarden $version is not an official stable release"
+    token="$(fetch 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:vaultwarden/server:pull' \
+        | jq -ser 'select(length == 1) | .[0].token | strings | select(test("^[A-Za-z0-9._~+/=-]+\\z"))' 2>/dev/null)" \
+        || fail "malformed registry token"
+    digest="$(fetch -I -H "Authorization: Bearer $token" \
         -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json' \
-        "${REGISTRY}/manifests/${tag}" \
-        | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" {print $2; exit}')"
-    [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "invalid registry digest for ${tag}"
-    emit version "${tag%-alpine}"
+        "$REGISTRY/manifests/$version-alpine" \
+        | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" {print $2}')"
+    validate_pin_value VAULTWARDEN_DIGEST "$digest" || fail "invalid registry digest for $version-alpine"
+    emit version "$version"
     emit digest "$digest"
 }
 
 tools() {
-    local pins
-    pins="$(gh_api "${GH_API}/aptible/supercronic/releases?per_page=100" | jq -ser '
+    local record current amd arm
+    current="$(pin SUPERCRONIC_VERSION)"
+    amd="$(pin SUPERCRONIC_SHA256_amd64)"
+    arm="$(pin SUPERCRONIC_SHA256_arm64)"
+    record="$(gh_api "$GH_API/aptible/supercronic/releases?per_page=100" --paginate --slurp \
+        | jq -ser --arg current "$current" --arg old_amd "$amd" --arg old_arm "$arm" '
+        def version: ltrimstr("v") | split(".") | map(tonumber) | .[2] //= 0;
         def checksum($arch):
             "supercronic-linux-\($arch)" as $name | .tag_name as $tag
             | [.assets[] | select(.name == $name)] | select(length == 1) | .[0]
             | select(.browser_download_url == "https://github.com/aptible/supercronic/releases/download/\($tag)/\($name)")
             | .digest | strings | select(test("^sha256:[0-9a-f]{64}\\z")) | ltrimstr("sha256:");
         select(length == 1) | .[0] | arrays
+        | select(all(.[]; type == "array" and length > 0)) | add
         | map(select(.prerelease == false and .draft == false)
               | select(.tag_name | strings | test("^v[0-9]+(\\.[0-9]+){1,2}\\z")))
-        | max_by(.tag_name[1:] | split(".") | map(tonumber))
+        | group_by(.tag_name | version) | last | select(length == 1) | .[0]
         | select(.assets | type == "array")
         | checksum("amd64") as $amd | checksum("arm64") as $arm | select($amd != $arm)
+        | select((.tag_name | version) > ($current | version)
+                 or (.tag_name == $current and $amd == $old_amd and $arm == $old_arm))
         | "supercronic_sha_amd64=\($amd)\nsupercronic_sha_arm64=\($arm)\nsupercronic_version=\(.tag_name)"')" \
-        || fail "invalid Supercronic release or asset digests"
-    printf '%s\n' "$pins" >> "${GITHUB_OUTPUT:-/dev/stdout}"
-}
-
-compare() {
-    local pair name want have changed=false
-    for pair in "$@"; do
-        name="${pair%%=*}"
-        want="${pair#*=}"
-        have="$(pin "$name")"
-        if [ "$have" = "$want" ]; then
-            echo "ok   ${name}"
-        else
-            echo "diff ${name}: ${have} -> ${want}"
-            changed=true
-        fi
-    done
-    emit changed "$changed"
+        || fail "invalid Supercronic release, downgrade or unexpected asset change"
+    printf '%s\n' "$record" >> "${GITHUB_OUTPUT:-/dev/stdout}"
 }
 
 APPLY_TMP=""
 trap '[ -z "$APPLY_TMP" ] || rm -f "$APPLY_TMP"' EXIT
 
-apply() {
-    local pair name value escaped expressions=()
-    [ "$#" -gt 0 ] || usage_error "apply: no pins supplied"
+pins() {
+    local mode="$1" pair name value have seen=" " expressions=()
+    shift
+    [ "$#" -gt 0 ] || usage_error "$mode: no pins supplied"
     for pair in "$@"; do
-        case "$pair" in *=*) ;; *) usage_error "apply: expected NAME=VALUE, got '${pair}'" ;; esac
+        [[ "$pair" == *=* ]] || usage_error "$mode: expected NAME=VALUE"
         name="${pair%%=*}"
         value="${pair#*=}"
-        [[ "$name" =~ ^[A-Za-z0-9_]+$ ]] || usage_error "apply: '${name}' is not a valid pin name"
-        [ -n "$value" ] || usage_error "apply: ${name} has an empty value"
-        grep -q "^ARG ${name}=" "$DOCKERFILE" \
-            || usage_error "apply: ${name} is not declared in ${DOCKERFILE}"
-        validate_pin_value "$name" "$value" || usage_error "apply: ${name} has an invalid value"
-        escaped="$(printf '%s' "$value" | sed 's/[&\\|]/\\&/g')"
-        expressions+=(-e "s|^ARG ${name}=.*|ARG ${name}=${escaped}|")
+        have="$(pin "$name")"
+        [[ "$seen" != *" $name "* ]] || usage_error "$mode: duplicate $name"
+        seen+="$name "
+        [ -n "$value" ] || usage_error "$mode: $name has an empty value"
+        validate_pin_value "$name" "$value" || usage_error "$mode: $name has an invalid value"
+        if [ "$have" = "$value" ]; then
+            echo "ok   $name"
+        else
+            echo "diff $name: $have -> $value"
+            expressions+=(-e "s|^ARG $name=.*|ARG $name=$value|")
+        fi
     done
-    APPLY_TMP="$(mktemp)"
-    sed "${expressions[@]}" "$DOCKERFILE" > "$APPLY_TMP"
-    mv "$APPLY_TMP" "$DOCKERFILE"
-    APPLY_TMP=""
-    git --no-pager diff -- "$DOCKERFILE"
+    if [ "${#expressions[@]}" -eq 0 ]; then
+        emit changed false
+        return
+    fi
+    if [ "$mode" = apply ]; then
+        APPLY_TMP="$(mktemp)"
+        sed "${expressions[@]}" "$DOCKERFILE" > "$APPLY_TMP"
+        chmod 644 "$APPLY_TMP"
+        mv "$APPLY_TMP" "$DOCKERFILE"
+        APPLY_TMP=""
+        git --no-pager diff -- "$DOCKERFILE"
+    fi
+    emit changed true
 }
 
 apk() {
@@ -234,8 +231,7 @@ rebuild_needed() {
 case "${1:-}" in
     base)           base ;;
     tools)          tools ;;
-    compare)        shift; compare "$@" ;;
-    apply)          shift; apply "$@" ;;
+    compare|apply)  pins "$@" ;;
     apk)            shift; apk "$@" ;;
     manifest)       shift; manifest "$@" ;;
     rebuild-needed) shift; rebuild_needed "$@" ;;
