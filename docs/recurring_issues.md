@@ -238,8 +238,9 @@ skips the privileged job and verify the next Dependabot update separately.
 ### Scheduled Automation Convergence
 
 Run `50995834418` turned a failed validation into multiple alerts. Stop waiting on a failed
-required check, a closed PR or a changed head. Check both targets independently. Suppress a
-duplicate alert only when the jobs explain the failure and any required notification succeeded.
+required check, a closed PR or a changed head. Check both targets independently. Only exit 3
+permits recovery. Exit 4 requires a verified failure and successful delivery of any required alert.
+At `57759e0` swapping these codes passed the tests. Check the CLI at the age limit and one second past it.
 
 At `b9b972d` a missing count could trigger a duplicate build. At `d9ed5b1` filtering an incomplete
 record could select an older run for approval. Before filtering, `dependencies.sh workflow-run`

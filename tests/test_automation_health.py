@@ -32,7 +32,7 @@ def job(name="check", conclusion="success", status="completed"):
 
 class AutomationHealthTest(unittest.TestCase):
     def check(self, runs, *, jobs=None, workflow="workflow.yml", name="check", age=7200,
-              title=None, state="active", dispatches=None, manual_jobs=None, clock=None):
+              title=None, state="active", dispatches=None, manual_jobs=None):
         target = f"{ACTIONS}/workflows/{workflow}"
         payloads = {target: {"state": state}}
         for event, rows in (("schedule", runs), ("workflow_dispatch", dispatches)):
@@ -43,21 +43,13 @@ class AutomationHealthTest(unittest.TestCase):
             if isinstance(items, list):
                 items = [{"run_id": run_id} | row if isinstance(row, dict) else row for row in items]
             payloads[f"{ACTIONS}/runs/{run_id}/jobs?per_page=100"] = dict(jobs=items, total_count=len(items))
-        def api(path):
-            if clock and "event=schedule" in path:
-                clock.now.return_value = NOW
-            return payloads.pop(path)
-        return health.check_workflow("owner/repository", workflow, name, age, display_title=title,
-                                     now=None if clock else NOW, api=api)
+        return health.check_workflow("owner/repository", workflow, name, age, display_title=title, now=NOW, api=payloads.pop)
 
     def test_active_needs_a_recent_completed_success(self):
-        with mock.patch.object(health, "datetime", wraps=datetime) as clock:
-            clock.now.return_value = NOW.replace(hour=10)
-            self.assertEqual(self.check([run()], age=3600, clock=clock)[0], health.HEALTHY)
         for status in ("queued", "in_progress", "pending", "requested", "waiting"):
             active = run(id=2, status=status, conclusion=None)
             with self.subTest(status=status):
-                self.assertEqual(self.check([active, run()], age=3600)[0], health.HEALTHY)
+                self.assertEqual(self.check([active, run()], age=3600)[0], 0)
                 stuck = dict(active, created_at="2026-10-29T09:59:59Z")
                 self.assertEqual(self.check([run(), stuck, dict(active, id=3)])[0], health.UNHEALTHY)
                 self.assertEqual(self.check([run(), stuck], title=TITLE, age=7201)[0], health.HEALTHY)
@@ -66,11 +58,9 @@ class AutomationHealthTest(unittest.TestCase):
                     self.assertEqual(self.check(rows, age=age, dispatches=[])[0], health.UNHEALTHY)
 
     def test_latest_exact_natural_schedule_wins(self):
-        self.assertEqual(self.check([], state="disabled_inactivity")[0], health.UNHEALTHY)
+        self.assertEqual(self.check([], state="disabled_inactivity")[0], 1)
         ignored = [run(event="workflow_dispatch"), run(display_title=TITLE + " ")]
         self.assertEqual(self.check(ignored, title=TITLE, dispatches=[])[0], health.STALE)
-        rows = [run(id=2, created_at="2026-10-29T09:00:00Z"), run(conclusion="failure")]
-        self.assertEqual(self.check(rows, jobs=[job(conclusion="failure")])[0], health.TARGET_FAILED)
         page = [run(id=i, display_title="Nightly cleanup") for i in range(2, 102)]
         self.assertEqual(self.check(page, title=TITLE, dispatches=[])[0], health.STALE)
         self.assertEqual(self.check([run(), *page], title=TITLE)[0], health.HEALTHY)
@@ -204,12 +194,22 @@ class AutomationHealthTest(unittest.TestCase):
                         {"now": NOW.replace(tzinfo=None)}):
             self.assertRaises(health.HealthError, health.check_workflow, **(valid | invalid), api=self.fail)
 
-    def test_cli_preserves_failure_status(self):
-        args = ["--workflow", "workflow.yml", "--job", "check", "--max-age", "1",
-                "--display-title", TITLE, "--repository", "owner/repository"]
-        with mock.patch.object(health, "check_workflow", return_value=(4, "failed")), mock.patch("sys.stderr", io.StringIO()) as errors:
-            self.assertEqual(health.main(args), 4)
-            self.assertEqual(errors.getvalue(), "failed\n")
+    @mock.patch.object(health, "datetime", wraps=datetime)
+    def test_cli_exit_codes_use_the_time_after_the_schedule_read(self, clock):
+        def responses():
+            rows = [run(id=2, created_at="2026-10-29T09:00:00Z"), run(conclusion="failure")]
+            yield json.dumps({"state": "active"})
+            clock.now.return_value = NOW
+            yield json.dumps(dict(total_count=len(rows), workflow_runs=rows))
+            yield json.dumps(dict(total_count=1, jobs=[dict(job(conclusion="failure"), run_id=1)]))
+            yield json.dumps(dict(total_count=0, workflow_runs=[]))
+
+        args = ["--workflow", "workflow.yml", "--job", "check", "--repository", "owner/repository", "--display-title", TITLE]
+        for age, code, reason in ((3600, 4, "scheduled run failed"), (3599, 3, "has no recent scheduled run")):
+            clock.now.return_value = NOW.replace(hour=10)
+            with mock.patch("subprocess.check_output", side_effect=responses()), mock.patch("sys.stderr", io.StringIO()) as err:
+                self.assertEqual(health.main([*args, "--max-age", str(age)]), code)
+                self.assertEqual(err.getvalue(), f"workflow.yml {reason}\n")
 
     def step(self, name, stubs, **env):
         workflow = ROOT / ".github/workflows/ghcr_cleanup.yml"
