@@ -103,12 +103,12 @@ class DependencyResolverTest(unittest.TestCase):
         self.bin = self.repo / "bin"
         self.bin.mkdir()
         self.output = self.repo / "output"
-        self.env = os.environ | {"PATH": f"{self.bin}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(self.output)}
+        self.env = os.environ | {"PATH": f"{self.bin}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(self.output),
+                                 "GITHUB_EVENT_NAME": "schedule", "REGISTRY": "registry.invalid", "IMAGE_NAME": "test"}
         self.output.write_text("", encoding="utf-8")
 
     def _git(self, *args: str) -> None:
-        result = run("git", *args, cwd=self.repo)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        run("git", *args, cwd=self.repo).check_returncode()
 
     def _deps(self, *args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
         result = run("scripts/ci/dependencies.sh", *args, cwd=self.repo, env=self.env)
@@ -180,9 +180,9 @@ esac
             self.env["PAGE"] = json.dumps(bad)
             self._reject("base", "Docker Hub")
 
-    def _reject(self, command: str, error: str) -> None:
+    def _reject(self, command: str, error: str, *args: str) -> None:
         self.output.write_text("")
-        result = self._deps(command)
+        result = self._deps(command, *args)
         self.assertEqual((result.returncode, self.output.read_text()), (1, ""), result.stderr)
         self.assertIn(error, result.stderr)
 
@@ -239,36 +239,29 @@ esac
 
     def test_missing_timeout_fails_closed_and_mutation_control_catches_fallback(self) -> None:
         marker = self._isolate_command("gh")
-        result = self._deps("tools")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("requires timeout or gtimeout", result.stderr)
+        self._reject("tools", "requires timeout or gtimeout")
         self.assertFalse(marker.exists())
 
         source = (ROOT / "scripts/ci/dependencies.sh").read_text(encoding="utf-8")
         expected_guard = 'fail "$1 requires timeout or gtimeout to enforce DEPS_$timeout_var"'
         self.assertEqual(source.count(expected_guard), 1)
-        mutated = self.repo / "scripts" / "ci" / "deps-mutated.sh"
-        mutated.write_text(source.replace(expected_guard, '{ "$@"; return; }', 1), encoding="utf-8")
-        mutated.chmod(0o755)
-        result = run(str(mutated), "tools", cwd=self.repo, env=self.env)
-        self.assertNotEqual(result.returncode, 0)
+        write_executable(self.repo / "scripts/ci/dependencies.sh", source.replace(expected_guard, '{ "$@"; return; }', 1))
+        self.assertNotEqual(self._deps("tools").returncode, 0)
         self.assertTrue(marker.exists())
 
     def test_real_timeout_stops_a_stalled_gh_request(self) -> None:
         write_executable(self.bin / "gh", "#!/bin/sh\nexec sleep 5\n")
         self.env["DEPS_GH_TIMEOUT"] = "1"
         started = time.monotonic()
-        result = self._deps("tools")
+        self.assertNotEqual(self._deps("tools").returncode, 0)
         elapsed = time.monotonic() - started
-        self.assertNotEqual(result.returncode, 0)
         self.assertTrue(0.9 <= elapsed < 2.5, elapsed)
 
     def test_gtimeout_is_an_accepted_bounded_fallback(self) -> None:
         marker = self._isolate_command("gh")
         timeout_log = self.repo / "gtimeout-args"
         write_executable(self.bin / "gtimeout", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{timeout_log}"\nshift 3\nexec "$@"\n')
-        result = self._deps("tools")
-        self.assertNotEqual(result.returncode, 0)
+        self.assertNotEqual(self._deps("tools").returncode, 0)
         self.assertTrue(marker.exists())
         self.assertRegex(timeout_log.read_text(encoding="utf-8"), r"^-k 2 30 gh api https://api\.github\.com/")
 
@@ -281,11 +274,10 @@ esac
         for rows in ("", "APK_EOF", header, header + row, "unexpected output", "bad apk row",
                      header + row + "truncated\nAPK_EOF", header + "bad apk row\nAPK_EOF", header + "APK_EOF\nAPK_EOF"):
             self.env.update(APK_ROWS=indexes + rows, APK_EXIT="0")
-            self.assertNotEqual(self._deps("apk", "image").returncode, 0, rows)
-            self.assertEqual(self.output.read_text(), "")
+            self._reject("apk", "incomplete data", "image")
         build = (ROOT / ".github/workflows/build_and_deploy.yml").read_text()
         decide = workflow_step_script(build, "Decide whether a scheduled rebuild is needed")
-        self.env.update(GITHUB_EVENT_NAME="schedule", REGISTRY="registry.invalid", IMAGE_NAME="test", APK_ROWS=indexes + header + "APK_EOF")
+        self.env["APK_ROWS"] = indexes + header + "APK_EOF"
         self._check_step_codes(decide, "APK_EXIT", {"125": 1})
         self._check_step_codes(decide, "APK_ROWS", {indexes.replace(repo, "") + header + "APK_EOF": 1 for repo in ("main", "community")})
         self.assertEqual(self.output.read_text(), "")
@@ -298,9 +290,8 @@ esac
             self.assertEqual(self.output.read_text(), f"needed={str(count > 0).lower()}\n")
             self.assertIn(f"upgradable packages: {count}", self._deps("apk", "image", check=True).stdout)
             self.assertIn(f"count={count}", self.output.read_text().splitlines())
-        for base, published, code in (
-            ("0", "0", 1), ("1", "0", 1), ("0", "1", 0), ("1", "1", 0), ("bad", "2", 2), ("0", "", 2),
-        ):
+        cases = (("0", "0", 1), ("1", "0", 1), ("0", "1", 0), ("1", "1", 0), ("bad", "2", 2), ("0", "", 2))
+        for base, published, code in cases:
             self.assertEqual(self._deps("rebuild-needed", base, published).returncode, code, (base, published))
         self.assertEqual(self._deps("rebuild-needed", "0", "0", "extra").returncode, 2)
         self.assertEqual(self._deps("unknown").returncode, 2)
@@ -322,11 +313,20 @@ esac
         decide = workflow_step_script(build, "Decide whether a scheduled rebuild is needed")
         self.assertIn("needs: rebuild_check", build)
         self.assertIn("needs.rebuild_check.outputs.needed == 'true'", build)
-        self.env.update(GITHUB_EVENT_NAME="schedule", REGISTRY="registry.invalid", IMAGE_NAME="test", DIGEST=DIGEST)
-        stub = '#!/bin/sh\n[ "$3" = --count ] || exit 42\nprintf "%s\\n" "$COUNT"\n'
-        write_executable(self.repo / "scripts/ci/dependencies.sh", stub)
+        write_executable(self.repo / "scripts/ci/dependencies.sh", '''#!/bin/sh
+[ "$3" = --count ] && [ "$2" = "$EXPECTED_IMAGE" ] || exit 42
+[ "$DOCKER_DEFAULT_PLATFORM" != "$STALE" ] || exit 44
+printf "%s\\n" "$COUNT"
+''')
         invalid = {"bad": 1, "": 1, "1\n0": 1, "1\nupgradable packages: 0": 1}
+        write_executable(self.bin / "timeout", '#!/bin/sh\nprintf "%s" "$PACKAGES"\nexit "$INVENTORY_EXIT"\n')
+        self.env.update(INDEX_DIGEST=DIGEST, COUNT="0", STALE="none", INVENTORY_EXIT="0", PACKAGES="apk-tools-3.0.0-r1\n",
+                        EXPECTED_IMAGE=f"registry.invalid/test@{DIGEST}")
+        self._check_step_codes(verify, "INVENTORY_EXIT", {"125": 125})
+        self._check_step_codes(verify, "PACKAGES", {"": 1, "unexpected": 1, "x-1-r0\npartial": 1, "x-1-r0\n" * 2: 1})
+        self._check_step_codes(verify, "STALE", {"linux/amd64": 44, "linux/arm64": 44})
         self._check_step_codes(verify, "COUNT", {**invalid, "0": 0, "1": 1})
+        self.env["EXPECTED_IMAGE"] = "registry.invalid/test:latest"
         self._check_step_codes(decide, "COUNT", invalid)
         self.assertEqual(self.output.read_text(), "")
         self.env["GITHUB_EVENT_NAME"] = "push"
@@ -338,16 +338,14 @@ esac
         step = workflow.split("      - name: Compare packages in the published image\n")[1].split("\n\n", 1)[0]
         self.assertIn("if: github.event_name != 'workflow_run'", textwrap.dedent(step).splitlines())
         self.assertNotIn("continue-on-error", step)
-        self.env.update(REGISTRY="registry.invalid", IMAGE_NAME="test", APK_ROWS="v [x/main]\nv [x/community]\nAPK_TABLE\nInstalled: Available:\nAPK_EOF")
+        self.env["APK_ROWS"] = "v [x/main]\nv [x/community]\nAPK_TABLE\nInstalled: Available:\nAPK_EOF"
         write_executable(self.bin / "docker", '#!/bin/sh\nprintf "%s\\n" "$APK_ROWS"\nexit "$APK_EXIT"\n')
         self._check_step_codes(step.split("run: ")[1], "APK_EXIT", {"125": 1, "0": 0})
         self.assertNotIn("steps.apk.outputs.count != '0'", workflow)
 
     def test_docker_commands_fail_closed_without_a_timeout_program(self) -> None:
         marker = self._isolate_command("docker")
-        result = self._deps("apk", "image")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("requires timeout or gtimeout", result.stderr)
+        self._reject("apk", "requires timeout or gtimeout", "image")
         self.assertFalse(marker.exists())
 
 
