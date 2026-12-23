@@ -8,6 +8,7 @@ The image has no Python. Use shell snippets for checks inside it.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import urlencode
 
 
 class Suite:
@@ -159,8 +161,10 @@ def wait_for_alive(container: str) -> bool:
     return False
 
 
-def probe_code(container: str, *args: str) -> str:
-    return exec_in(container, "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", *args).stdout.strip()
+def probe_code(container: str, path: str, *headers: str, host: str = "example.com") -> str:
+    args = [arg for header in (f"Host: {host}", *headers) for arg in ("-H", header)]
+    url = f"http://127.0.0.1:8080{path}"
+    return exec_in(container, "curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", *args, url).stdout.strip()
 
 
 def start_stack(image: str, name: str, extra_env: dict[str, str] | None = None) -> str:
@@ -1048,15 +1052,17 @@ def check_app_exit_stops_stack(image: str) -> None:
 
 
 def access_log(container: str) -> str:
-    return combined(docker("logs", container, check=False))
+    result = docker("logs", container, check=False)
+    if result.returncode:
+        raise SystemExit("container logs unavailable")
+    return combined(result)
 
 
 def check_host_whitelist(container: str) -> None:
-    allowed = probe_code(container, "-H", "Host: example.com", "http://127.0.0.1:8080/api/config")
-    denied = probe_code(container, "-H", "Host: evil.example", "http://127.0.0.1:8080/api/config")
-    # /alive is deliberately matched before the whitelist, or Fly would pull a
-    # machine whose proxy is fine but whose domain secret is wrong.
-    alive = probe_code(container, "-H", "Host: evil.example", "http://127.0.0.1:8080/alive")
+    allowed = probe_code(container, "/api/config")
+    denied = probe_code(container, "/api/config", host="evil.example")
+    # Fly must still see /alive if the domain setting is wrong.
+    alive = probe_code(container, "/alive", host="evil.example")
     if (allowed, denied, alive) == ("200", "403", "200"):
         suite.ok("the host whitelist serves the configured domain, refuses others and keeps /alive reachable")
     else:
@@ -1064,46 +1070,15 @@ def check_host_whitelist(container: str) -> None:
         suite.report()
 
 
-def check_client_ip(container: str) -> None:
-    """Fly overwrites Fly-Client-IP at the edge; CF-Connecting-IP may not be trusted."""
-    probe_code(container, "-H", "Host: example.com", "-H", f"Fly-Client-IP: {FLY_CLIENT_IP}", "http://127.0.0.1:8080/api/config")
-    probe_code(container, "-H", "Host: example.com", "-H", f"CF-Connecting-IP: {CF_CONNECTING_IP}", "http://127.0.0.1:8080/api/config")
-
-
 def check_admin_access_boundary(container: str) -> None:
     """Only Cloudflare Access traffic with the expected header reaches /admin."""
-    direct = probe_code(container, "-H", "Host: example.com", "http://127.0.0.1:8080/admin")
-    forged = probe_code(
-        container,
-        "-H",
-        "Host: example.com",
-        "-H",
-        f"Fly-Client-IP: {FLY_CLIENT_IP}",
-        "-H",
-        "Cf-Access-Jwt-Assertion: forged",
-        "http://127.0.0.1:8080/admin",
-    )
-    no_jwt = probe_code(
-        container,
-        "-H",
-        "Host: example.com",
-        "-H",
-        "Fly-Client-IP: 173.245.48.10",
-        "http://127.0.0.1:8080/admin",
-    )
-    via_cloudflare = probe_code(
-        container,
-        "-H",
-        "Host: example.com",
-        "-H",
-        "Fly-Client-IP: 173.245.48.10",
-        "-H",
-        f"CF-Connecting-IP: {FLY_CLIENT_IP}",
-        "-H",
-        "Cf-Access-Jwt-Assertion: selftest",
-        "http://127.0.0.1:8080/admin",
-    )
-    ordinary = probe_code(container, "-H", "Host: example.com", "http://127.0.0.1:8080/api/config")
+    edge = "Fly-Client-IP: 173.245.48.10"
+    direct = probe_code(container, "/admin")
+    forged = probe_code(container, "/admin", f"Fly-Client-IP: {FLY_CLIENT_IP}", "Cf-Access-Jwt-Assertion: forged")
+    no_jwt = probe_code(container, "/admin", edge)
+    via_cloudflare = probe_code(container, "/admin", edge, f"CF-Connecting-IP: {FLY_CLIENT_IP}",
+                                "Cf-Access-Jwt-Assertion: selftest")
+    ordinary = probe_code(container, "/api/config")
     # The main stack configures an admin token like production, so the authorized
     # probe must render the admin entry with an exact 200. Accepting any non-403
     # status would also pass a proxy 502.
@@ -1118,89 +1093,62 @@ def check_admin_access_boundary(container: str) -> None:
     suite.report()
 
 
-def check_access_log(container: str) -> str:
-    """Capture the log once, and prove the probes are in it before asserting on it."""
-    log = access_log(container)
-    if '"uri": "/api/config"' in log:
-        suite.ok("the smoke probes reached the access log")
-    else:
-        suite.bad("no access log lines for the smoke probes")
-        print("\n".join(log.splitlines()[-20:]), file=sys.stderr)
-        suite.report()
-    if f'"client_ip": "{FLY_CLIENT_IP}"' in log:
-        suite.ok("Fly-Client-IP is trusted as the client address")
-    else:
-        suite.bad("Fly-Client-IP did not reach the access log")
-        print("\n".join(line for line in log.splitlines() if '"client_ip"' in line), file=sys.stderr)
-        suite.report()
-    if f'"client_ip": "{CF_CONNECTING_IP}"' in log:
-        suite.bad("a spoofed CF-Connecting-IP was trusted as the client address")
-        suite.report()
-    suite.ok("a spoofed CF-Connecting-IP is not trusted as the client address")
-    return log
-
-
-def check_redaction(container: str, log: str) -> None:
-    """Every header the Caddyfile filters has to stay out of the access log."""
-    filter_headers = re.findall(r"request>headers>(\S+) delete", (REPO_ROOT / "config" / "Caddyfile").read_text())
-    if len(filter_headers) < 5:
-        suite.bad(f"only {len(filter_headers)} header filter lines were found in the Caddyfile")
-        suite.report()
-
-    args = ["-H", "Host: example.com"]
-    values: list[str] = []
-    for header in filter_headers:
-        key = header.lower()
-        # Fly-Client-IP is the address Caddy parses into the log's client_ip
-        # field, so its value belongs there and only its key can be asserted.
-        if key == "fly-client-ip":
+def verify_log_probes(log: str, prefix: str, protected: dict[str, str]) -> None:
+    records = {}
+    for line in log.splitlines():
+        if '"X-Log-Probe"' not in line:
             continue
-        if key == "x-forwarded-for":
-            value = X_FORWARDED_FOR_IP
-        elif key == "x-real-ip":
-            value = X_REAL_IP
-        else:
-            value = f"smoke-{header}-{os.getpid()}"
-        args += ["-H", f"{header}: {value}"]
-        values.append(value)
-    probe_code(container, *args, "http://127.0.0.1:8080/api/config")
-    time.sleep(3)
+        entry = json.loads(line[line.index("{"):])
+        request = entry["request"]
+        headers = request["headers"]
+        (marker,) = headers["X-Log-Probe"]
+        if not isinstance(marker, str) or not marker.startswith(prefix):
+            continue
+        marker = marker.removeprefix(prefix)
+        if marker in records or entry["status"] != 200:
+            raise ValueError("duplicate or unsuccessful access log probe")
+        if protected.keys() & {key.lower() for key in headers}:
+            raise ValueError("a filtered header key reached the access log")
+        records[marker] = request
+    if records.keys() != {"direct", "forwarded"}:
+        raise ValueError("missing or unexpected access log probe")
+    direct, forwarded = records["direct"], records["forwarded"]
+    if direct["uri"] != "/api/config" or forwarded["uri"] != "/api/config?redacted":
+        raise ValueError("unexpected probe path or unredacted query")
+    client = direct["client_ip"]
+    if not client or client != direct["remote_ip"] or client == CF_CONNECTING_IP:
+        raise ValueError("unexpected direct client address")
+    if forwarded["client_ip"] != FLY_CLIENT_IP:
+        raise ValueError("unexpected forwarded client address")
+    if any(value in log for key, value in protected.items() if key != "fly-client-ip"):
+        raise ValueError("a protected value reached the log")
 
-    log = access_log(container)
-    leaked = [value for value in values if value in log]
-    if "fly-client-ip" in log.lower():
-        leaked.append("Fly-Client-IP-header")
-    if leaked:
-        suite.bad(f"filtered headers reached the access log: {' '.join(leaked)}")
-        suite.report()
-    suite.ok(
-        "every header the Caddyfile filters stays out of the access log "
-        f"({len(values)} values, plus Fly-Client-IP as client_ip)"
-    )
 
-
-def check_query_redaction(container: str) -> None:
-    """Query strings can carry one-time credentials and belong out of the log."""
-    path_marker = f"smoke-query-{os.getpid()}"
-    secret_marker = f"secret-query-{os.getpid()}"
-    path = f"/query-probe-{path_marker}"
-    query = f"token={secret_marker}&email={secret_marker}%40example.invalid"
-    probe_code(container, "-H", "Host: example.com", f"http://127.0.0.1:8080{path}?{query}")
-    time.sleep(3)
-
-    log = access_log(container)
-    def fail(message: str) -> None:
-        suite.bad(message)
-        print("\n".join(line for line in log.splitlines() if "query-probe" in line), file=sys.stderr)
-        suite.report()
-
-    if f'"uri": "{path}' not in log:
-        fail("the query-redaction probe did not reach the access log")
-    if secret_marker in log:
-        fail("a query string value reached the access log")
-    if f'"uri": "{path}?redacted"' not in log:
-        fail("the access log does not retain a redacted query marker")
-    suite.ok("query string values stay out of the access log")
+def check_access_log(container: str) -> None:
+    prefix = os.urandom(8).hex() + "-"
+    caddy = (REPO_ROOT / "config/Caddyfile").read_text()
+    filtered = re.findall(r"request>headers>(\S+) delete", caddy)
+    values = {name.lower(): f"smoke-{name}" for name in filtered}
+    # Only the parsed client address may retain the Fly header value.
+    values.update({"fly-client-ip": FLY_CLIENT_IP, "x-real-ip": X_REAL_IP, "x-forwarded-for": X_FORWARDED_FOR_IP})
+    headers = [f"{name}: {value}" for name, value in values.items()]
+    direct = probe_code(container, "/api/config", f"X-Log-Probe: {prefix}direct", f"CF-Connecting-IP: {CF_CONNECTING_IP}")
+    marker = "fixture-query"
+    query = urlencode({"token": marker, "email": marker + "@example.invalid"})
+    forwarded = probe_code(container, f"/api/config?{query}", f"X-Log-Probe: {prefix}forwarded", *headers)
+    suite.same("both log probes succeeded", ("200", "200"), (direct, forwarded))
+    for _ in range(30):
+        log = access_log(container)
+        if log.count(prefix) >= 2:
+            break
+        time.sleep(0.1)
+    try:
+        verify_log_probes(log, prefix, values | {"query": marker})
+    except (KeyError, TypeError, json.JSONDecodeError):
+        raise SystemExit("malformed access log record") from None
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    suite.ok("access logs retain client addresses and redact filtered headers and queries")
 
 
 def response_headers(container: str, *args: str) -> dict[str, str]:
@@ -1739,12 +1687,9 @@ def main() -> int:
     suite.ok("/alive responded through Caddy")
 
     check_host_whitelist(container)
-    check_client_ip(container)
     check_admin_access_boundary(container)
     check_security_headers(container)
-    log = check_access_log(container)
-    check_redaction(container, log)
-    check_query_redaction(container)
+    check_access_log(container)
     check_process_supervision(container)
 
     check_apk_stub(work, image)
