@@ -111,8 +111,7 @@ class AutomationHealthTest(unittest.TestCase):
         for payload in ({"total_count": 6, "jobs": operation}, {"jobs": []}):
             with self.assertRaises(health.HealthError):
                 health.records(payload, "jobs")
-        older = manual | {"created_at": "2026-10-29T10:00:00Z"}
-        page = [older | {"id": i} for i in range(2, 103)]
+        page = [dict(manual, id=i, created_at="2026-10-29T10:00:00Z") for i in range(2, 103)]
         self.assertEqual(self.check([run()], dispatches=page, **options)[0], health.STALE)
         with self.assertRaisesRegex(health.HealthError, "incomplete dispatch history"):
             self.check([], dispatches=page, manual_jobs={i: audit for i in range(2, 103)}, **options)
@@ -178,16 +177,17 @@ class AutomationHealthTest(unittest.TestCase):
         for options in ({"jobs": "bad"}, {"jobs": [None]}, {"state": {}}, {"title": 1}, {"title": ""}):
             with self.assertRaises(health.HealthError):
                 self.check([run()], **options)
-        for runs in ([run(), run()], "bad", [run(head_branch="dev")], [run(head_branch=None)]):
-            with self.assertRaises(health.HealthError):
-                self.check(runs)
+        other = run(display_title="Nightly cleanup")
+        for runs in ([run(), run()], [run(), other], [other, run()], [other, other], [dict(other, id=None)],
+                     "bad", [run(head_branch="dev")], [run(head_branch=None)]):
+            with self.subTest(runs=runs), self.assertRaises(health.HealthError):
+                self.check(runs, title=TITLE, dispatches=[])
 
     def test_api_errors_do_not_leak_command_output(self):
         failed = subprocess.CompletedProcess([], 1, stdout="", stderr="sensitive diagnostic")
         for response, reason in ((failed, "request failed$"), (subprocess.TimeoutExpired([], 20), "could not complete")):
-            with mock.patch.object(health.subprocess, "run", side_effect=[response]), \
-                    self.assertRaisesRegex(health.HealthError, reason):
-                health.gh_api(TARGET)
+            with mock.patch.object(health.subprocess, "run", side_effect=[response]):
+                self.assertRaisesRegex(health.HealthError, reason, health.gh_api, TARGET)
 
     def test_invalid_invocation_is_rejected(self):
         for invalid in ({"repository": "owner"}, {"workflow": "../workflow.yml"}, {"job": ""},

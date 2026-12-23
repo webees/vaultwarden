@@ -223,13 +223,14 @@ required check, a closed PR or a changed head. Check both targets independently.
 duplicate alert only when the jobs explain the failure and any required notification succeeded.
 
 Only scheduled runs on `main` prove liveness. In `63cc687` a successful job could mask a
-contradictory one. `scripts/ci/automation_health.py` now checks the complete job set, including
-skips. Cleanup and watchdog runs are mutually exclusive. Older runs lack `registry_window`.
+contradictory one. In `1173cdf` filtering by title could hide a duplicate run ID and permit a
+retry. Check run IDs before titles and verify the whole job set, including skips. Cleanup and
+watchdog runs are mutually exclusive. Older runs lack `registry_window`.
 
-Allow one recovery per stale interval. Stop if more pages exist but no schedule matches the
-first 100 runs. In `b9b972d` a manual drill could consume the retry. Ignore only verified maintenance
-with the dependency check skipped. Recheck `tests/test_automation_health.py` when jobs,
-conditions or pagination change.
+`scripts/ci/automation_health.py` allows one recovery per stale interval. Stop if more pages
+exist but no schedule matches the first 100 runs. In `b9b972d` a manual drill could consume
+the retry. Ignore only verified maintenance with the dependency check skipped. Recheck
+`tests/test_automation_health.py` when jobs, conditions or pagination change.
 
 ### Image Promotion
 
