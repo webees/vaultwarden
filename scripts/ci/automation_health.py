@@ -57,7 +57,7 @@ def timestamp(value: object) -> datetime:
 
 
 def matching_runs(payload: object, display_title: str | None, event: str = "schedule", *, since=None):
-    matches = {}
+    seen, history = set(), []
     for run in records(payload, "workflow_runs"):
         if require_text(run.get("event"), "event") != event:
             continue
@@ -65,20 +65,21 @@ def matching_runs(payload: object, display_title: str | None, event: str = "sche
             if event == "workflow_dispatch":
                 continue
             raise HealthError("expected a workflow run on main")
+        run_id = run.get("id")
+        if type(run_id) is not int or run_id <= 0 or run_id in seen:
+            raise HealthError("invalid or duplicate workflow run id")
+        seen.add(run_id)
         if event == "schedule":
             title = require_text(run.get("display_title"), "schedule title")
             if display_title is not None and title != display_title:
                 continue
-        run_id = run.get("id")
-        if type(run_id) is not int or run_id <= 0 or run_id in matches:
-            raise HealthError("invalid or duplicate workflow run id")
         status, outcome = run.get("status"), run.get("conclusion", "")
         if status == "completed":
             require_text(outcome, "run conclusion")
         elif status not in ACTIVE_STATUSES or outcome is not None:
             raise HealthError("invalid run status or conclusion")
-        matches[run_id] = (timestamp(run.get("created_at")), run_id, outcome)
-    history = sorted(matches.values(), reverse=True)
+        history.append((timestamp(run.get("created_at")), run_id, outcome))
+    history.sort(reverse=True)
     if payload["total_count"] > 100:
         if event == "schedule" and not history:
             raise HealthError("incomplete schedule history")
@@ -145,10 +146,9 @@ def check_workflow(
     if schedules:
         if schedules[0][0] > current:
             raise HealthError("scheduled run is in the future")
-        completed = next((row for row in schedules if row[2] is not None), None)
-        if not completed or completed[2] not in ("success", "failure"):
+        created, run_id, conclusion = next((row for row in schedules if row[2] is not None), (None, None, None))
+        if conclusion not in ("success", "failure"):
             return UNHEALTHY, f"{workflow} has no conclusive scheduled result"
-        created, run_id, conclusion = completed
         stale = (current - created).total_seconds() > max_age_seconds
         if stale and any(row[2] is None for row in schedules):
             return UNHEALTHY, f"{workflow} is active without a recent completion"
