@@ -257,11 +257,13 @@ the dependency check skipped. Cover mixed runs in `tests/test_automation_health.
 
 ### Image Promotion
 
-Run `40985898001` was cancelled after publication. In `51266410273` Docker rejected a second
-platform pull by the same index digest. Bind the timestamp to the built index. Use each Linux
-child from `dependencies.sh manifest` for both its upgrade probe and package inventory.
-Smoke-test amd64 before promoting the index. Check the index and child again before deployment.
-`test_package_count_workflow_gates` checks both references. Promotion tests vary each digest.
+Run `40985898001` stopped after publishing an unverified image. After `f47a69d` the tag check
+still accepted extra tags. Push only a 12-digit Shanghai timestamp. Use metadata for labels.
+`test_image_timestamp` covers invalid values. The promotion test checks the write and readback.
+
+Run `51266410273` failed on a second pull by index. Match the index to the build and check
+packages by Linux child digest (`test_package_count_workflow_gates`). Promote to `latest` only
+after the amd64 smoke test. Verify both digests again before deployment.
 
 At `82734d2` an incomplete run list or missing build job could let a retry replace `latest`.
 Bind the run number to its ID, commit and event on `main`. A newer push or manual run takes

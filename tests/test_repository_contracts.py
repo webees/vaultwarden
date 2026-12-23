@@ -48,6 +48,12 @@ def write_executable(path: Path, body: str) -> None:
     path.chmod(0o755)
 
 
+def linux_manifest(index: str, amd64: str) -> dict:
+    images = (("amd64", amd64), ("arm64", "sha256:" + "c" * 64))
+    rows = [{"platform": {"os": "linux", "architecture": arch}, "digest": digest} for arch, digest in images]
+    return {"digest": index, "manifests": rows}
+
+
 def tracked_files() -> list[Path]:
     paths = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT, timeout=10)
     return [ROOT / os.fsdecode(name) for name in paths.split(b"\0") if name]
@@ -301,6 +307,33 @@ esac
             with self.subTest(variable=variable, value=value):
                 result = run("/bin/bash", "-c", script, cwd=self.repo, env=self.env | {variable: value})
                 self.assertEqual(result.returncode, code, result.stderr)
+
+    def test_published_manifest_and_digest_are_strict(self) -> None:
+        write_executable(self.bin / "timeout", '#!/bin/sh\nshift 3\nexec "$@"\n')
+        write_executable(self.bin / "docker", '#!/bin/sh\nprintf "%s\\n" "$MANIFEST"\nexit "$EXIT"\n')
+        image, index = "ghcr.io/owner/repository", "sha256:" + "b" * 64
+        manifest = linux_manifest(index, DIGEST)
+        amd, arm = manifest["manifests"]
+        payload = json.dumps(manifest)
+        self.env.update(MANIFEST=payload, EXIT="0")
+        result = self._deps("manifest", image, "latest", check=True)
+        expected = f"index={index}\ndigest={DIGEST}\nimage={image}@{DIGEST}\narm64_image={image}@{arm['digest']}\n"
+        self.assertEqual(result.stdout, expected)
+        invalid = ([amd], [amd, arm, amd], [arm, dict(amd, digest="short")], [amd, dict(arm, digest=DIGEST)],
+                   [arm, dict(amd, platform={"os": "windows", "architecture": "amd64"})])
+        cases = [(json.dumps(dict(manifest, manifests=rows)), "0") for rows in invalid]
+        for raw, code in cases + [("bad", "0"), (payload + payload, "0"), (payload, "1")]:
+            self.env.update(MANIFEST=raw, EXIT=code)
+            result = self._deps("manifest", image, "latest")
+            self.assertNotEqual(result.returncode, 0, raw)
+            self.assertFalse(result.stdout)
+
+    def test_image_timestamp(self) -> None:
+        clock = workflow_step_script(BUILD, "Compute image timestamp")
+        write_executable(self.bin / "date", '#!/bin/sh\n[ "$TZ:$1" = "Asia/Shanghai:+%Y%m%d%H%M" ] && echo "$STAMP"\n')
+        invalid = ("", "latest", "20261223165", "2026122316589", "202612231658,latest", "202612231658\nlatest")
+        self._check_step_codes(clock, "STAMP", dict.fromkeys(invalid, 1) | {"202612231658": 0})
+        self.assertEqual(self.output.read_text(), "value=202612231658\n")
 
     def test_package_count_workflow_gates(self) -> None:
         rebuild = workflow_step_script(UPDATES, "Rebuild when only Alpine packages moved")
@@ -606,62 +639,32 @@ class RepositoryHygieneTest(unittest.TestCase):
             self.assertEqual(run("/bin/bash", "-c", weaken, cwd=ROOT, env=env).returncode, 0)
             self.assertIn("close 103", actions.read_text(encoding="utf-8"))
 
-    def test_published_manifest_and_digest_are_strict(self) -> None:
-        index = "sha256:" + "b" * 64
-        amd = {"platform": {"os": "linux", "architecture": "amd64"}, "digest": DIGEST}
-        arm = {"platform": {"os": "linux", "architecture": "arm64"}, "digest": "sha256:" + "c" * 64}
-        image = "ghcr.io/owner/repository"
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            write_executable(root / "timeout", '#!/bin/sh\nshift 3\nexec "$@"\n')
-            write_executable(root / "docker", '#!/bin/sh\nprintf "%s\\n" "$MANIFEST"\nexit "$EXIT"\n')
-            env = os.environ | {"PATH": f"{root}:{os.environ['PATH']}", "EXIT": "0"}
-            for rows, valid in (([amd, arm], True), ([amd], False), ([amd, arm, amd], False),
-                                ([arm, {**amd, "digest": "short"}], False), ([amd, {**arm, "digest": DIGEST}], False),
-                                ([arm, {**amd, "platform": {"os": "windows", "architecture": "amd64"}}], False)):
-                payload = json.dumps({"digest": index, "manifests": rows})
-                args = ("scripts/ci/dependencies.sh", "manifest", image, "latest")
-                result = run(*args, env=env | {"MANIFEST": payload})
-                self.assertEqual(result.returncode == 0, valid, result.stderr)
-                expected = f"index={index}\ndigest={DIGEST}\nimage={image}@{DIGEST}\narm64_image={image}@{arm['digest']}\n"
-                self.assertEqual(result.stdout, expected if valid else "")
-            payload = json.dumps({"digest": index, "manifests": [amd, arm]})
-            for raw, code in (("bad", "0"), (payload, "1"), (payload + payload, "0")):
-                result = run(*args, env=env | {"MANIFEST": raw, "EXIT": code})
-                self.assertNotEqual(result.returncode, 0)
-                self.assertFalse(result.stdout)
-
     def test_latest_is_promoted_only_after_runtime_verification(self) -> None:
         self.assertNotIn("type=raw,value=latest", BUILD)
         steps = ("Build and push multi-arch image", "Runtime smoke test the published image", "Promote the verified image to latest")
         self.assertTrue(BUILD.index(steps[0]) < BUILD.index(steps[1]) < BUILD.index(steps[2]))
+        publish = BUILD.split(steps[0], 1)[1].split("      - name:", 1)[0]
+        self.assertEqual(re.findall(r"(?m)^ +tags: (.*)$", publish),
+                         ["${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.timestamp.outputs.value }}"])
         promotion = workflow_step_script(BUILD, steps[2])
-        checks = ('grep -Fxq "index=$INDEX_DIGEST"', 'grep -Fxq "digest=$AMD64_DIGEST"')
-        with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp) / "out"
-            env = os.environ | {"REGISTRY": "ghcr.io", "IMAGE_NAME": "owner/repo", "INDEX_DIGEST": "sha256:" + "b" * 64,
-                                "AMD64_DIGEST": DIGEST, "PATH": f"{tmp}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(output)}
-            write_executable(Path(tmp) / "timeout", '#!/bin/sh\nif [ "$1" = -k ]; then shift 3; else shift; fi\nexec "$@"\n')
-            write_executable(Path(tmp) / "docker", textwrap.dedent(r'''
-                #!/bin/sh
-                if [ "$3" = create ]; then
-                    [ "$4" = --tag ] && [ "$5" = ghcr.io/owner/repo:latest ] && [ "$6" = "ghcr.io/owner/repo@$INDEX_DIGEST" ]
-                else
-                    echo "$MANIFEST"
-                fi
-            ''').lstrip())
-            other = "sha256:" + "d" * 64
-            for index, amd, valid in ((env["INDEX_DIGEST"], DIGEST, True), (other, DIGEST, False),
-                                      (env["INDEX_DIGEST"], other, False)):
-                rows = [{"platform": {"os": "linux", "architecture": arch}, "digest": value}
-                        for arch, value in (("amd64", amd), ("arm64", "sha256:" + "c" * 64))]
-                payload = json.dumps({"digest": index, "manifests": rows})
-                result = run("bash", "-c", promotion, env=env | {"MANIFEST": payload})
-                self.assertEqual(result.returncode == 0, valid, result.stderr)
-                guard = checks[0] if index != env["INDEX_DIGEST"] else checks[1]
-                self.assertEqual(promotion.count(guard), 1)
-                mutated = promotion.replace(guard, "true", 1)
-                result = run("bash", "-c", mutated, env=env | {"MANIFEST": payload})
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tag, index, other = "ghcr.io/owner/repo:latest", "sha256:" + "b" * 64, "sha256:" + "d" * 64
+        env = os.environ | {"REGISTRY": "ghcr.io", "IMAGE_NAME": "owner/repo", "INDEX_DIGEST": index,
+                            "AMD64_DIGEST": DIGEST, "PATH": f"{root}:{os.environ['PATH']}"}
+        write_executable(root / "timeout", '#!/bin/sh\nif [ "$1" = -k ]; then shift 3; else shift; fi\nexec "$@"\n')
+        write_executable(root / "docker", '#!/bin/sh\nprintf "%s\\n" CALL "$@" >> "$0.calls"\necho "$MANIFEST"\n')
+        calls = root / "docker.calls"
+        expected = ["CALL", "buildx", "imagetools", "create", "--tag", tag, f"ghcr.io/owner/repo@{index}",
+                    "CALL", "buildx", "imagetools", "inspect", tag, "--format", "{{json .Manifest}}"]
+        for published, amd, guard in ((index, DIGEST, None), (other, DIGEST, 'grep -Fxq "index=$INDEX_DIGEST"'),
+                                      (index, other, 'grep -Fxq "digest=$AMD64_DIGEST"')):
+            env["MANIFEST"] = json.dumps(linux_manifest(published, amd))
+            calls.write_text("")
+            result = run("bash", "-c", promotion, env=env)
+            self.assertEqual(result.returncode == 0, guard is None, result.stderr)
+            self.assertEqual(calls.read_text().splitlines(), expected)
+            if guard:
+                result = run("bash", "-c", promotion.replace(guard, "true", 1), env=env)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_deploy_requires_the_current_latest_amd64_image(self) -> None:
@@ -671,11 +674,9 @@ class RepositoryHygieneTest(unittest.TestCase):
         for amd, code, allowed in ((DIGEST, 0, False), (expected, 1, False), (expected, 0, True)):
             with self.subTest(amd=amd, code=code), tempfile.TemporaryDirectory() as tmp:
                 called = Path(tmp) / "called"
-                rows = [{"platform": {"os": "linux", "architecture": arch}, "digest": digest}
-                        for arch, digest in (("amd64", amd), ("arm64", "sha256:" + "c" * 64))]
                 env = {"PATH": f"{tmp}:{os.environ['PATH']}", "REGISTRY": "ghcr.io", "IMAGE_NAME": "owner/repo",
                        "EXPECTED_IMAGE": IMAGE, "FLY_APP": "test-app", "DEPLOY_VERIFY_TIMEOUT_SECONDS": "0",
-                       "MANIFEST": json.dumps({"digest": "sha256:" + "b" * 64, "manifests": rows}),
+                       "MANIFEST": json.dumps(linux_manifest("sha256:" + "b" * 64, amd)),
                        "CALLED": str(called), "RELEASES": json.dumps([RELEASE]), "STATUS": json.dumps(STATUS)}
                 write_executable(Path(tmp) / "docker", f'#!/bin/sh\n[ "$4" = ghcr.io/owner/repo:latest ] || exit 2\necho "$MANIFEST"\nexit {code}\n')
                 write_executable(Path(tmp) / "flyctl", '#!/bin/sh\necho "$1" >> "$CALLED"\ncase "$1" in releases) echo "$RELEASES" ;; status) echo "$STATUS" ;; esac\n')
