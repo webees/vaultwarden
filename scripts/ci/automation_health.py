@@ -14,7 +14,6 @@ from typing import Any, Callable, Sequence
 
 HEALTHY, UNHEALTHY, STALE, TARGET_FAILED = 0, 1, 3, 4
 ACTIVE_STATUSES = ("queued", "in_progress", "pending", "requested", "waiting")
-DEPENDENCY_JOBS = {"check", "production_audit", "fly_operation"}
 
 
 class HealthError(ValueError):
@@ -91,30 +90,33 @@ def matching_runs(payload: object, display_title: str | None, event: str = "sche
 def verified_jobs(payload, workflow: str, job: str, conclusion: str, *, maintenance=False) -> bool:
     results = {}
     for item in records(payload, "jobs"):
-        name, outcome = item.get("name"), item.get("conclusion")
-        if not isinstance(name, str) or not name.strip() or name in results:
+        name = item.get("name")
+        if not isinstance(name, str) or name in results or item.get("status") != "completed":
             return False
-        if item.get("status") != "completed" or outcome not in ("success", "failure", "skipped"):
-            return False
-        results[name] = outcome
-    required = DEPENDENCY_JOBS | {job} if workflow == "dependency_updates.yml" else {job}
-    if maintenance:
-        pair = results.get("fly_operation"), results.get("production_audit")
-        if results.get("check") != "skipped" or pair not in ((conclusion, "skipped"), ("skipped", conclusion)):
-            return False
-    elif any(results.get(key) not in ("success", "failure") for key in required):
-        return False
-    if workflow == "build_and_deploy.yml":
-        states = [results.get(key) for key in ("rebuild_check", "build", "deploy")]
-        while states and states[-1] == "skipped":
-            states.pop()
-        return len(results) == 3 and states[-1] == conclusion and all(s == "success" for s in states[:-1])
-    failed = {name for name, result in results.items() if result == "failure"}
-    if conclusion == "success":
-        return not failed
+        results[name] = item.get("conclusion")
     if workflow == "dependency_updates.yml":
-        return bool(failed) and failed <= DEPENDENCY_JOBS and results.get("notify_failure") == "success"
-    return failed == {job}
+        notice = "success" if conclusion == "failure" else "skipped"
+        if results.pop("notify_failure", None) != notice or results.pop("dependabot_automerge", None) != "skipped":
+            return False
+        if job != "check" or results.keys() != {"check", "production_audit", "fly_operation"}:
+            return False
+        if maintenance:
+            pair = results["fly_operation"], results["production_audit"]
+            return results["check"] == "skipped" and pair in ((conclusion, "skipped"), ("skipped", conclusion))
+        states = results.values()
+        return all(s in ("success", "failure") for s in states) and ("failure" in states) == (conclusion == "failure")
+    if workflow == "ghcr_cleanup.yml":
+        if job == "cleanup":
+            expected = dict(cleanup=conclusion, dependency_watchdog="skipped")
+            return results in (expected, dict(expected, registry_window="success"))
+        expected = dict(cleanup="skipped", dependency_watchdog=conclusion)
+        return job == "dependency_watchdog" and results in (expected, dict(expected, registry_window="skipped"))
+    if workflow == "build_and_deploy.yml":
+        stages = ("rebuild_check", "build", "deploy")
+        states = tuple(results.get(key) for key in stages)
+        return job == stages[0] and len(results) == 3 and states in (
+            (conclusion, "skipped", "skipped"), ("success", conclusion, "skipped"), ("success", "success", conclusion))
+    return results == {job: conclusion}
 
 
 def check_workflow(
