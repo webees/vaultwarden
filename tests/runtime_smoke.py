@@ -1,15 +1,9 @@
 #!/usr/bin/env python3
-"""Boot an image and run the checks that only exist at container runtime.
-
-The Caddyfile has to validate, the process stack has to come up unprivileged,
-the backup paths have to work inside the image, and the proxy has to keep
-credentials out of its access log. Shared by the validate and build workflows so
-the merge path tests the exact digest it publishes.
+"""Check the published image's unprivileged services, proxy, backups and recovery.
 
 Usage: tests/runtime_smoke.py <image>
 
-Everything that runs inside the image is one command or a short `sh` snippet:
-the image ships no Python on purpose, so that part cannot move here.
+The image has no Python. Use shell snippets for checks inside it.
 """
 
 from __future__ import annotations
@@ -1682,14 +1676,18 @@ umask 000
 cd /data/restic-logs
 head -c 300 /dev/zero >old.log
 cp old.log new.log
+head -c 351 /dev/zero >.hidden.log
 chown vaultwarden:vaultwarden ./*.log
 RESTIC_LOG_MAX_BYTES=350 RESTIC_LOG_DIR_MAX_BYTES=1000 BACKUP_MAX_USAGE_PERCENT=100 /restic.sh check-disk
 [ "$(wc -c <old.log)" -eq 300 ] && [ "$(wc -c <new.log)" -eq 300 ] || exit 1
+[ "$(wc -c <.hidden.log)" -eq 350 ]
 [ "$(stat -c %a [0-9]*.log)" = 600 ]
-rm -f *.log
-head -c 999 /dev/zero >old.log
-RESTIC_LOG_MAX_BYTES=1000 RESTIC_LOG_DIR_MAX_BYTES=1000 BACKUP_MAX_USAGE_PERCENT=100 /restic.sh check-disk
-[ ! -f old.log ]
+rm -f *.log .hidden.log
+old="$(printf 'keep\nold.log')"
+printf x >keep
+head -c 999 /dev/zero >"$old"
+RESTIC_LOG_MAX_BYTES=1000 RESTIC_LOG_DIR_MAX_BYTES=1000 BACKUP_MAX_USAGE_PERCENT=100 timeout 10 /restic.sh check-disk
+[ ! -f "$old" ] && [ "$(cat keep)" = x ] || exit 1
 set -- [0-9]*.log
 [ "$#" = 1 ]
 [ "$(wc -c <"$1")" -le 1000 ]
