@@ -20,18 +20,20 @@ Do not optimize, score, merge, deploy, or claim completion while required eviden
 
 History: `5cd1219` lost the capture limit. `6751d9e` checked retention only before backup.
 In `4d0dedd` hidden logs escaped truncation and a newline in a filename could stall cleanup.
+In `d165e2e` a successful append masked a failed read and discarded earlier entries.
 
-Final decision: cap output before capture and on disk. Separate simultaneous jobs by process ID.
-Check retention before work and before backup success. Bound the directory after short jobs.
-Replace logs atomically. Count file sizes once per pass, compare whole paths, skip links and
-preserve the current log. Fail if cleanup cannot make progress.
+Final decision: bound capture and disk usage. Separate jobs by PID. Check retention before work,
+before backup success, after alerts and after short jobs. Replace logs atomically only after successful reads
+and writes. Count every regular file once per pass, skip links and remove only old log files.
+Keep the active log and fail if cleanup stalls.
 
-Authority: `scripts/container/restic.sh:trim_logs`, `log` and `run_command`.
+Authority: `scripts/container/restic.sh:trim_logs`, `write_log_entry`, `log` and `run_command`.
 
 Mutation control: `tests/runtime_smoke.py:check_post_backup_trim_failure`.
 
-Regression gate: `check_log_mode` covers private logs, hidden files and names with newlines.
-Failed capture or cleanup must block backend work or a new success marker.
+Regression gate: `check_log_mode` covers private, hidden and multiline names.
+`check_restic_output_and_limit_failures` injects stream and file read errors. Both must fail.
+A failed append must keep the old log and remove the temporary file.
 
 ## Outbound Network Bounds
 
@@ -82,26 +84,29 @@ and retries after restart. Reject corrupt keys, malformed configuration and unsa
 
 History: `508f17a` restored lock recovery. `1249cba` separated drill failures from backup freshness.
 A held lock could still conceal an overdue job. `af51b96` restored prune diagnostics.
+In `d165e2e` changing the log path selected another lock. Snapshot listing took no lock.
 
 Final decision: Status writes are atomic or fail without truncating the previous marker. Only a valid
 backup may initialize a missing repository. Retry one explicit lock error after normal Restic unlock.
-A running job needs a live lock and recent start. Serialize backup, verification and both restore modes.
-Read freshness under the lock before declaring a job abandoned. Keep the prior success time on failure. Stop the
-container on a vault exit or five consecutive short exits of either supervised service.
+Backup, snapshot listing, verification and both restore modes share `/data/restic-logs/backup.lock`
+regardless of `RESTIC_LOG_DIR`. A running job needs a live lock and a recent start. Read the
+marker under lock before declaring abandonment. Keep the prior success time on failure.
+Stop the container on a vault exit or five consecutive short exits of either supervised service.
 
 The restart probe from `d4cd093` accepted any new PID, even alongside the old process.
 `tests/runtime_smoke.py:service_pid` requires one process per service with the intended user
 and arguments. Recheck both after restarting Caddy or Supercronic.
 
-Authority: `scripts/container/restic.sh:repository_access`, `write_status` and `scripts/container/services.sh:supervise`.
+Authority: `scripts/container/restic.sh:repository_access`, `lock_database`, `write_status` and `scripts/container/services.sh:supervise`.
 
 Mutation control: `tests/test_recurring_gate.py:test_repository_access_recovers_only_from_explicit_lock`
 and `tests/test_recurring_gate.py:test_state_write_mutation_allows_previous_marker_loss`.
 
 Regression gate: a failed start marker must leave the old state intact, skip the database and
 repository, and alert once per configured channel. `tests/runtime_smoke.py:check_status_write_failure`
-extends the write failures from `644f4d9`. Test lock contention, stale or duplicate fields, failed
-prune and restart loops separately.
+extends the write failures from `644f4d9`. `check_backup_transitions` holds the shared lock across
+both log paths. No competing job may reach the backend or replace the marker. Test stale or
+duplicate fields, failed prune and restart loops separately.
 
 ## Runtime Harness Lifecycle
 

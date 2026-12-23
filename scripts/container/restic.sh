@@ -12,7 +12,8 @@ fi
 
 umask 077
 APP_NAME="${FLY_APP_NAME:-Vaultwarden}" DATA=/data
-LOG_DIR="${RESTIC_LOG_DIR:-/data/restic-logs}"
+LOCK_DIR=/data/restic-logs
+LOG_DIR="${RESTIC_LOG_DIR:-$LOCK_DIR}"
 LOG="$LOG_DIR/$(date +%Y%m%d_%H%M%S)_$$.log"
 STATUS_FILE=/data/backup-status.txt
 MAX_STATUS_BYTES=4096
@@ -64,8 +65,8 @@ done < <(env -0)
 write_log_entry() {
     local body="$1" tmp
     tmp="$(mktemp "${LOG}.tmp.XXXXXX")" || return 1
-    { [ ! -s "$LOG" ] || tail -c "$MAX_LOG_BYTES" "$LOG"; printf '%s\n' "$body"; } \
-        | tail -c "$MAX_LOG_BYTES" > "$tmp" && mv -f "$tmp" "$LOG" && printf '%s\n' "$body" && return 0
+    { [ ! -s "$LOG" ] || tail -c "$MAX_LOG_BYTES" "$LOG" || exit 1; printf '%s\n' "$body"; } |
+        tail -c "$MAX_LOG_BYTES" > "$tmp" && mv -f "$tmp" "$LOG" && printf '%s\n' "$body" && return 0
     rm -f "$tmp"
     echo "Error: cannot write bounded output to ${LOG}" >&2
     return 1
@@ -83,7 +84,7 @@ log() {
     [ -z "$body" ] || write_log_entry "$body" || exit 2
 }
 
-log_safe() { ( log "$@" ) || :; }
+log_safe() { [ -z "$LOG" ] || ( log "$@" && enforce_log_budget ) || echo "Warning: cannot maintain notification log" >&2; }
 
 write_status() {
     local state="$1" message="${2:-}" body tmp
@@ -195,9 +196,7 @@ notify_rare() { local a=0 b=0; send_mail "$1" || a=$?; send_telegram "$1" || b=$
 notify_test() {
     local failed=""
     [ -n "${SMTP_TO:-}" ] || failed="SMTP_TO is not configured"
-    if [ -z "$TELEGRAM_BOT_TOKEN" ]; then
-        failed="${failed:+${failed}; }TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must both be configured"
-    fi
+    [ -n "$TELEGRAM_BOT_TOKEN" ] || failed="${failed:+${failed}; }TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must both be configured"
     [ -z "$failed" ] || { log "Notification test cannot run: ${failed}"; return 2; }
     if notify_rare "Notification test"; then log "Notification test passed"; return 0; fi
     log "Notification test failed"
@@ -290,13 +289,13 @@ enforce_log_budget() {
     local total oldest file size=(-c %s)
     [[ $OSTYPE != darwin* ]] || size=(-f %z)
     while :; do
-        total="$(find "$LOG_DIR" -maxdepth 1 -type f ! -name backup.lock -exec stat "${size[@]}" {} + |
+        total="$(find "$LOG_DIR" -maxdepth 1 -type f -exec stat "${size[@]}" {} + |
             LC_ALL=C awk '{total += $1} END {printf "%.0f\n", total}')" || return 1
         [[ $total =~ ^[0-9]{1,18}$ ]] || return 1
         # Compare paths directly. Line-oriented output cannot represent every filename.
         oldest=
         for file in "$LOG_DIR"/{*,.*}; do
-            [[ ! -L "$file" && -f "$file" && "$file" != "$LOG_DIR/backup.lock" ]] || continue
+            [[ ! -L "$file" && -f "$file" ]] || continue
             [[ -r "$file" ]] || { echo "Warning: cannot enforce the per-file log cap" >&2; return 1; }
             [[ "$file" != "$LOG" && ( ${file##*/} == *.log || ${file##*/} == *.log.tmp.* ) ]] || continue
             if [[ ! $oldest || "$file" -ot "$oldest" ]]; then oldest=$file; fi
@@ -308,8 +307,9 @@ enforce_log_budget() {
 
 LOCK_HELD=false
 lock_database() {
-    local rc=0 lock="$LOG_DIR/backup.lock"
-    if [ -L "$lock" ] || { [ -e "$lock" ] && [ ! -f "$lock" ]; } || ! exec 9>>"$lock"; then
+    # All commands share the same lock even when they write logs elsewhere.
+    local rc=0 lock="$LOCK_DIR/backup.lock"
+    if [[ -L "$LOCK_DIR" || -L "$lock" || ( -e "$lock" && ! -f "$lock" ) ]] || ! exec 9>>"$lock"; then
         echo "Cannot create $lock" >&2
         load_status
         CURRENT_STEP="Cannot create backup lock"
@@ -431,13 +431,6 @@ restore_test() {
     log "The cold boot kept the restored database"
 }
 
-verify() {
-    trap 'finish_maintenance "Repository verification"' EXIT
-    lock_database wait
-    repository_access false
-    run "Repository data verification" "$LONG_TIMEOUT" restic check --read-data-subset="${VERIFY_SUBSET:-10%}" --retry-lock="${VERIFY_RETRY_LOCK:-10m}"
-}
-
 check_freshness() {
     lock_database probe
     local limit="${BACKUP_MAX_AGE:-7200}" now age uptime
@@ -492,7 +485,7 @@ fi
 
 valid_log_directory "$LOG_DIR" || { echo "Error: RESTIC_LOG_DIR must be a dedicated directory" >&2; exit 2; }
 mkdir -p "$LOG_DIR" 2>/dev/null || :
-trim_logs || { echo "Error: cannot enforce log limits; refusing to create a new log" >&2; guard_failure "Log directory limits cannot be enforced"; }
+trim_logs || { echo "Error: cannot enforce log limits; refusing to create a new log" >&2; LOG="" guard_failure "Log directory limits cannot be enforced"; }
 if [ "$COMMAND" != backup ]; then
     trap 'enforce_log_budget || exit 2' EXIT
     ( : >> "$LOG" ) || { echo "Error: cannot create ${LOG}" >&2; exit 2; }
@@ -514,7 +507,14 @@ case "$COMMAND" in
     check-disk) check_disk ;;
     notify-test) notify_test ;;
     restore|restore-test) restore "${2:-}" ;;
-    snapshots) repository_access false; run_command true "Snapshot list" "$QUICK_TIMEOUT" restic snapshots ;;
-    verify) verify ;;
+    snapshots|verify)
+        [ "$COMMAND" != verify ] || trap 'finish_maintenance "Repository verification"' EXIT
+        lock_database wait
+        repository_access false
+        if [ "$COMMAND" = snapshots ]; then
+            run_command true "Snapshot list" "$QUICK_TIMEOUT" restic snapshots
+        else
+            run "Repository data verification" "$LONG_TIMEOUT" restic check --read-data-subset="${VERIFY_SUBSET:-10%}" --retry-lock="${VERIFY_RETRY_LOCK:-10m}"
+        fi ;;
     *) echo "Usage: $0 {backup|check-freshness|check-disk|notify-test|restore <id>|restore-test [id]|snapshots|verify}"; exit 1 ;;
 esac
