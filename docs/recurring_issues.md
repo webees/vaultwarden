@@ -203,10 +203,11 @@ skips the privileged job and verify the next Dependabot update separately.
 Run `50995834418` turned one failed validation into multiple alerts. Stop on a failed required check,
 a closed PR or changed head. Suppress secondary alerts only for established job failures. Missing,
 cancelled or malformed evidence fails the monitor. Both targets are checked even after the first fails.
-Only scheduled runs on `main` prove liveness. In `b9b972d` a manual drill could block recovery.
-For stale schedules, `scripts/ci/automation_health.py` allows one recovery. Ignore a manual run
-only if its jobs prove that it ran maintenance and skipped the dependency check. Recheck this
-rule in `tests/test_automation_health.py` when the workflow's job names or conditions change.
+Only scheduled runs on `main` prove liveness. If none of the first 100 runs match the schedule
+and more pages exist, stop. An unseen run may still be active. `scripts/ci/automation_health.py`
+allows one recovery per stale interval. In `b9b972d` a manual drill could consume that retry.
+Ignore manual runs only when jobs prove maintenance ran and the dependency check was skipped.
+Recheck `tests/test_automation_health.py` when changing job names, conditions or pagination.
 
 ### Image Promotion
 

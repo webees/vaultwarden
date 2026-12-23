@@ -43,46 +43,47 @@ def records(payload: object, key: str) -> list[dict]:
     return items
 
 
-def nonempty(value: object) -> bool:
-    return isinstance(value, str) and bool(value.strip())
+def require_text(value: object, field: str, pattern: str | None = None) -> str:
+    if not isinstance(value, str) or not value.strip() or (pattern and not re.fullmatch(pattern, value)):
+        raise HealthError(f"invalid {field}")
+    return value
 
 
 def timestamp(value: object) -> datetime:
+    stamp = require_text(value, "run creation time", r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
     try:
-        parsed = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
-    except (TypeError, ValueError) as error:
+        return datetime.fromisoformat(stamp[:-1]).replace(tzinfo=timezone.utc)
+    except ValueError as error:
         raise HealthError("invalid run creation time") from error
-    if parsed.strftime("%Y-%m-%dT%H:%M:%SZ") != value:
-        raise HealthError("invalid run creation time")
-    return parsed.replace(tzinfo=timezone.utc)
 
 
 def matching_runs(payload: object, display_title: str | None, event: str = "schedule", *, since=None):
     matches = {}
     for run in records(payload, "workflow_runs"):
-        if not nonempty(run.get("event")):
-            raise HealthError("missing workflow event")
-        if run["event"] != event:
+        if require_text(run.get("event"), "event") != event:
             continue
-        if run.get("head_branch") != "main":
-            if event == "workflow_dispatch" and nonempty(run.get("head_branch")):
+        if require_text(run.get("head_branch"), "branch") != "main":
+            if event == "workflow_dispatch":
                 continue
             raise HealthError("expected a workflow run on main")
-        if event == "schedule" and not nonempty(run.get("display_title")):
-            raise HealthError("missing schedule title")
-        if display_title is not None and run["display_title"] != display_title:
-            continue
+        if event == "schedule":
+            title = require_text(run.get("display_title"), "schedule title")
+            if display_title is not None and title != display_title:
+                continue
         run_id = run.get("id")
         if type(run_id) is not int or run_id <= 0 or run_id in matches:
             raise HealthError("invalid or duplicate workflow run id")
         status, outcome = run.get("status"), run.get("conclusion", "")
-        completed = status == "completed" and nonempty(outcome)
-        if not completed and (status not in ACTIVE_STATUSES or outcome is not None):
+        if status == "completed":
+            require_text(outcome, "run conclusion")
+        elif status not in ACTIVE_STATUSES or outcome is not None:
             raise HealthError("invalid run status or conclusion")
         matches[run_id] = (timestamp(run.get("created_at")), run_id, outcome)
     history = sorted(matches.values(), reverse=True)
-    if event == "workflow_dispatch" and payload["total_count"] > 100:
-        if not history or not since or history[-1][0] >= since:
+    if payload["total_count"] > 100:
+        if event == "schedule" and not history:
+            raise HealthError("incomplete schedule history")
+        if event == "workflow_dispatch" and (not history or since is None or history[-1][0] >= since):
             raise HealthError("incomplete dispatch history")
     return history if since is None else [row for row in history if row[0] >= since]
 
@@ -91,7 +92,7 @@ def verified_jobs(payload, workflow: str, job: str, conclusion: str, *, maintena
     results = {}
     for item in records(payload, "jobs"):
         name, outcome = item.get("name"), item.get("conclusion")
-        if not nonempty(name) or name in results:
+        if not isinstance(name, str) or not name.strip() or name in results:
             return False
         if item.get("status") != "completed" or outcome not in ("success", "failure", "skipped"):
             return False
@@ -120,24 +121,22 @@ def check_workflow(
     repository: str, workflow: str, job: str, max_age_seconds: int, *,
     display_title: str | None = None, now: datetime | None = None, api: Callable = gh_api,
 ) -> tuple[int, str]:
-    if not nonempty(repository) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
-        raise HealthError("invalid repository")
-    if not nonempty(workflow) or not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", workflow):
-        raise HealthError("invalid workflow")
+    require_text(repository, "repository", r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+    require_text(workflow, "workflow", r"[A-Za-z0-9_.-]+\.ya?ml")
     if type(max_age_seconds) is not int or max_age_seconds <= 0:
         raise HealthError("invalid max age")
-    if not nonempty(job) or (display_title is not None and not nonempty(display_title)):
-        raise HealthError("invalid job or display title")
+    require_text(job, "job")
+    if display_title is not None:
+        require_text(display_title, "display title")
     current = datetime.now(timezone.utc) if now is None else now
     if not isinstance(current, datetime) or current.utcoffset() is None:
         raise HealthError("current time must include a timezone")
 
     actions = f"repos/{repository}/actions"
     target = f"{actions}/workflows/{workflow}"
-    state = api(target)
-    if not isinstance(state, dict) or not isinstance(state.get("state"), str):
-        raise HealthError("invalid workflow state")
-    if state["state"] != "active":
+    metadata = api(target)
+    state = metadata.get("state") if isinstance(metadata, dict) else None
+    if require_text(state, "workflow state") != "active":
         return UNHEALTHY, f"{workflow} is not active"
 
     schedules = matching_runs(api(f"{target}/runs?event=schedule&branch=main&per_page=100"), display_title)

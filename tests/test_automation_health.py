@@ -56,7 +56,7 @@ class AutomationHealthTest(unittest.TestCase):
                 self.assertEqual(self.check([active, run()])[0], health.HEALTHY)
                 self.assertEqual(self.check([active])[0], health.UNHEALTHY)
                 self.assertEqual(self.check([active], age=60)[0], health.UNHEALTHY)
-                self.assertEqual(self.check([run(), active], age=60)[0], health.UNHEALTHY)
+                self.assertEqual(self.check([run(), active], age=60, dispatches=[])[0], health.UNHEALTHY)
 
     def test_latest_exact_natural_schedule_wins(self):
         self.assertEqual(self.check([], state="disabled_inactivity")[0], health.UNHEALTHY)
@@ -65,6 +65,11 @@ class AutomationHealthTest(unittest.TestCase):
         failed = run(conclusion="failure")
         old = run(id=2, created_at="2026-10-29T09:00:00Z")
         self.assertEqual(self.check([old, failed], jobs=[job(conclusion="failure")])[0], health.TARGET_FAILED)
+        page = [run(id=i, display_title="Nightly cleanup") for i in range(2, 102)]
+        self.assertEqual(self.check(page, title=TITLE, dispatches=[])[0], health.STALE)
+        self.assertEqual(self.check([run(), *page], title=TITLE)[0], health.HEALTHY)
+        with self.assertRaisesRegex(health.HealthError, "incomplete schedule history"):
+            self.check([*page, run(status="queued", conclusion=None)], title=TITLE, dispatches=[])
 
     def test_recovery_once_since_last_schedule_or_first_run(self):
         manual = run(id=3, event="workflow_dispatch", display_title="Manual maintenance")
@@ -108,7 +113,7 @@ class AutomationHealthTest(unittest.TestCase):
         page = [older | {"id": i} for i in range(2, 103)]
         self.assertEqual(self.check([run()], dispatches=page, **options)[0], health.STALE)
         with self.assertRaisesRegex(health.HealthError, "incomplete dispatch history"):
-            self.check([], dispatches=page, **options)
+            self.check([], dispatches=page, manual_jobs={i: audit for i in range(2, 103)}, **options)
 
     def test_unproven_outcomes_neither_suppress_nor_recover(self):
         for age in (60, 7200):
