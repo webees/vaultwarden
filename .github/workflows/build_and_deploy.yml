@@ -124,31 +124,18 @@ jobs:
       - name: Compute image timestamp
         id: timestamp
         run: |
+          set -eu
           value="$(TZ=Asia/Shanghai date +%Y%m%d%H%M)"
+          [[ "$value" =~ ^[0-9]{12}$ ]] || { echo "::error::Invalid image timestamp"; exit 1; }
           echo "value=${value}" >> "$GITHUB_OUTPUT"
-          echo "cache-bust=${value}" >> "$GITHUB_OUTPUT"
           echo "Image timestamp: ${value}"
 
-      - name: Extract Docker metadata
+      - name: Generate image labels
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=${{ steps.timestamp.outputs.value }},enable=true
-
-      - name: Verify timestamp tag
-        env:
-          TIMESTAMP_TAG: ${{ steps.timestamp.outputs.value }}
-          METADATA_TAGS: ${{ steps.meta.outputs.tags }}
-        run: |
-          expected="${REGISTRY}/${IMAGE_NAME}:${TIMESTAMP_TAG}"
-          if ! grep -Fxq "$expected" <<< "$METADATA_TAGS"; then
-            echo "Missing timestamp tag: ${expected}" >&2
-            echo "$METADATA_TAGS" >&2
-            exit 1
-          fi
-          echo "Timestamp tag verified: ${expected}"
+          tags: type=raw,value=${{ steps.timestamp.outputs.value }}
 
       - name: Build and push multi-arch image
         id: publish
@@ -160,10 +147,9 @@ jobs:
           DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
-          build-args: |
-            CACHE_BUST=${{ steps.timestamp.outputs.cache-bust }}
+          build-args: CACHE_BUST=${{ steps.timestamp.outputs.value }}
           push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.timestamp.outputs.value }}
           labels: ${{ steps.meta.outputs.labels }}
           platforms: linux/amd64,linux/arm64
           provenance: false
