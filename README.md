@@ -103,10 +103,10 @@ fly ssh console --app "$FLY_APP" -C "/restic.sh check-disk"
 fly ssh console --app "$FLY_APP" -C "/restic.sh snapshots"
 ```
 
-Telegram alerts cover failed backups, disk and freshness checks, verification and drills. SMTP also
-sends the run log for failed verifications and drills. Both channels are optional for scheduled jobs.
-`notify-test` requires both channels to deliver successfully. Successful backups, verifications and
-drills ping `HEALTHCHECK_URL` when configured. Failure alerts ping its `/fail` path.
+Telegram covers backup, disk, freshness, verification and restore failures. SMTP includes the run log
+for failed verifications and restores. Both channels are optional for scheduled jobs. `notify-test`
+requires `SMTP_HOST`, `SMTP_TO` and both Telegram settings. Both services must accept the test message.
+Backups, verifications and drills ping `HEALTHCHECK_URL` on success and its `/fail` path on failure.
 
 ### Restore drill
 

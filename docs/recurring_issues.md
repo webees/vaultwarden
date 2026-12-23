@@ -120,6 +120,8 @@ Authority: `tests/runtime_smoke.py:expect_shell`.
 Mutation control: `tests/test_recurring_gate.py:test_runtime_lifecycle_mutation_accepts_missing_pass_marker`.
 
 Regression gate: test interrupted runs, missing markers and a failed command followed by success.
+Removing APK probe images once pruned the untagged input before benchmarking. Delete each probe
+by ID with `--no-prune`. Run smoke and performance tests back to back on the same untagged image.
 
 ### Runtime Probe Configuration
 
@@ -260,7 +262,12 @@ Keep the promotion guard and `test_build_order_requires_complete_evidence` align
 Keep documentation, CI scripts and tests in the build ignore list. Include runtime inputs and
 `fly.toml`. The repository tests remove an ignored path and check the difference.
 
-### Failure Notification JSON Validation
+### Alert Delivery
+
+In `7164a6c`, `notify-test` sent an empty log before its first entry. Checking mail arguments
+missed the empty body. `restic.sh:notify_rare` sends the operation label before the bounded log
+and records only the mailer's exit status. `tests/runtime_smoke.py:check_smtp_delivery` checks
+the envelope, headers and body over STARTTLS for a test and a failed verification.
 
 Run `40983432496` corrupted JSON by masking an identifier before parsing. Require HTTP 200 and a
 true top-level boolean on the raw response. Never print a raw response. Test malformed and nested
