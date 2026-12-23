@@ -236,16 +236,7 @@ jobs:
           while (( SECONDS < deadline )); do
             run="$(timeout 30 gh api \
               "repos/${GITHUB_REPOSITORY}/actions/workflows/validate.yml/runs?event=pull_request&head_sha=${SHA}&per_page=20" |
-              jq -er --arg sha "$SHA" '
-                if (.workflow_runs | type) != "array" then error("invalid validate runs") else . end |
-                [.workflow_runs[] | select(.event == "pull_request" and .head_sha == $sha
-                  and .path == ".github/workflows/validate.yml")] | max_by(.id) |
-                if . == null then "missing"
-                elif (.id | type) != "number" or .id <= 0 then error("invalid validate run id")
-                elif .conclusion == "action_required" then .id
-                elif .conclusion == "success" or (.conclusion == null and
-                  (.status | IN("requested", "queued", "pending", "waiting", "in_progress"))) then "started"
-                else error("required validation failed") end')"
+              scripts/ci/dependencies.sh workflow-run pull_request "$SHA")"
             case "$run" in
               started) exit 0 ;;
               missing) sleep 10; continue ;;
@@ -312,13 +303,7 @@ jobs:
             if (( attempt > 1 )); then sleep 10; fi
             run_id="$(timeout 30 gh api \
               "repos/${GITHUB_REPOSITORY}/actions/runs?head_sha=${merge_sha}&event=push&per_page=20&branch=main" |
-              jq -er --arg sha "$merge_sha" '
-                .workflow_runs as $runs |
-                if ($runs | type) != "array" or (.total_count // ($runs | length)) != ($runs | length)
-                  or any($runs[]; .event != "push" or .head_sha != $sha or .head_branch != "main"
-                    or (.path | type) != "string" or (.id | type) != "number")
-                then error("invalid or incomplete push runs")
-                else [$runs[] | select(.path == ".github/workflows/build_and_deploy.yml")][0].id // "missing" end')"
+              scripts/ci/dependencies.sh workflow-run push "$merge_sha")"
             if [ "$run_id" != missing ]; then
               [[ "$run_id" =~ ^[1-9][0-9]*$ ]] || { echo "invalid push run id" >&2; exit 1; }
               echo "push build already exists for ${merge_sha}: run ${run_id}"
