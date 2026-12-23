@@ -39,11 +39,11 @@ before changing the secret.
 Set the `FLY_APP` and `FLY_API_TOKEN` repository secrets. Run [Build and Deploy](.github/workflows/build_and_deploy.yml)
 on `main` for the first deployment. Its path filters determine which pushes trigger builds.
 
-The workflow publishes a timestamped multi-architecture image to GHCR. On `main` it promotes the
-tested index to `latest` and deploys the amd64 digest. The newest release must be complete. Every
-Machine must be running the expected digest on a healthy host with all checks passing. Weekly builds
-depend on pending package upgrades. [Nightly cleanup](.github/workflows/ghcr_cleanup.yml) expires
-timestamp tags after 30 days.
+The build logs list installed Alpine packages for amd64 and arm64 by image index digest. Pending
+upgrades on either platform block promotion. After the amd64 smoke test on `main`, the workflow
+promotes the timestamped index to `latest` and deploys its amd64 digest. It verifies the release,
+Machine health and deployed digest. Weekly builds require pending upgrades on amd64.
+[Nightly cleanup](.github/workflows/ghcr_cleanup.yml) expires timestamp tags after 30 days.
 
 ### Image rollback
 
