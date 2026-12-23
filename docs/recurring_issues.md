@@ -89,6 +89,10 @@ A running job needs a live lock and recent start. Serialize backup, verification
 Read freshness under the lock before declaring a job abandoned. Keep the prior success time on failure. Stop the
 container on a vault exit or five consecutive short exits of either supervised service.
 
+The restart probe from `d4cd093` accepted any new PID, even alongside the old process.
+`tests/runtime_smoke.py:service_pid` requires one process per service with the intended user
+and arguments. Recheck both after restarting Caddy or Supercronic.
+
 Authority: `scripts/container/restic.sh:repository_access`, `write_status` and `scripts/container/services.sh:supervise`.
 
 Mutation control: `tests/test_recurring_gate.py:test_repository_access_recovers_only_from_explicit_lock`
