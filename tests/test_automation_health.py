@@ -88,13 +88,15 @@ class AutomationHealthTest(unittest.TestCase):
     def test_only_verified_maintenance_leaves_dependency_recovery_available(self):
         manual = run(id=2, event="workflow_dispatch")
         later = manual | {"id": 3, "created_at": "2026-10-29T11:45:00Z"}
+        idle = [job("dependabot_automerge", "skipped"), job("notify_failure", "skipped")]
         skip = job("check", "skipped")
-        audit = [skip, job("production_audit"), job("fly_operation", "skipped")]
-        operation = [skip, job("fly_operation"), job("production_audit", "skipped")]
-        options = dict(workflow="dependency_updates.yml", age=60,
-                       jobs=[job(), job("fly_operation"), job("production_audit")])
+        audit = [skip, job("production_audit"), job("fly_operation", "skipped"), *idle]
+        operation = [skip, job("fly_operation"), job("production_audit", "skipped"), *idle]
+        scheduled = [job(), job("fly_operation"), job("production_audit"), *idle]
+        options = dict(workflow="dependency_updates.yml", age=60, jobs=scheduled)
         for runs in ([], [run()]):
             for first, expected in ((operation, health.STALE), ([job()], 1), ([job(conclusion="failure")], 1),
+                                    ([job(), *operation[1:]], 1), ([skip, *scheduled[1:]], 1), (scheduled, 1),
                                     ([skip], 1), (operation[1:], 1), (operation + [skip], 1), ([], 1)):
                 with self.subTest(runs=runs, first=first):
                     status, _ = self.check(runs, dispatches=[manual, later], manual_jobs={2: first, 3: audit}, **options)
@@ -103,10 +105,10 @@ class AutomationHealthTest(unittest.TestCase):
         self.assertEqual(self.check([], dispatches=[active], **options)[0], health.UNHEALTHY)
         failed = [skip, job("fly_operation", "failure"), job("production_audit", "skipped")]
         for notice, expected in (("success", health.STALE), ("failure", health.UNHEALTHY)):
-            jobs = failed + [job("notify_failure", notice)]
+            jobs = failed + [idle[0], job("notify_failure", notice)]
             status, _ = self.check([], dispatches=[manual | {"conclusion": "failure"}], manual_jobs={2: jobs}, **options)
             self.assertEqual(status, expected)
-        for payload in ({"total_count": 4, "jobs": operation}, {"jobs": []}):
+        for payload in ({"total_count": 6, "jobs": operation}, {"jobs": []}):
             with self.assertRaises(health.HealthError):
                 health.records(payload, "jobs")
         older = manual | {"created_at": "2026-10-29T10:00:00Z"}
@@ -127,44 +129,45 @@ class AutomationHealthTest(unittest.TestCase):
             for conclusion in ("cancelled", "skipped", "timed_out"):
                 self.assertEqual(self.check([run(conclusion=conclusion)], age=age)[0], health.UNHEALTHY)
 
+    def assert_schedules(self, workflow, names, valid):
+        options = dict(workflow=workflow, name=names[0])
+        for states in product(("success", "failure", "skipped"), repeat=len(names)):
+            jobs = [job(name, state) for name, state in zip(names, states)]
+            for outcome, code in (("success", health.HEALTHY), ("failure", health.TARGET_FAILED)):
+                expected = code if valid.get(states) == outcome else health.UNHEALTHY
+                status, _ = self.check([run(conclusion=outcome)], jobs=jobs, **options)
+                self.assertEqual(status, expected, (options, states, outcome))
+
     def test_dependency_schedule_requires_all_jobs_and_notified_failures(self):
-        names = ("check", "production_audit", "fly_operation")
-        success = [job(name) for name in names]
-        notify = job("notify_failure")
-        workflow = "dependency_updates.yml"
-        self.assertEqual(self.check([run()], jobs=success, workflow=workflow)[0], health.HEALTHY)
-        for name in names:
-            others = [item for item in success if item["name"] != name]
-            self.assertEqual(self.check([run()], jobs=others, workflow=workflow)[0], health.UNHEALTHY)
-            failed = others + [job(name, "failure")]
-            for notice, expected in (([], 1), ([job("notify_failure", "failure")], 1), ([notify], 4),
-                                     ([job("notify_failure", "skipped")], 1), ([notify, notify], 1)):
-                status, _ = self.check([run(conclusion="failure")], jobs=failed + notice, workflow=workflow)
-                self.assertEqual(status, expected)
+        ok, fail, skip = "success", "failure", "skipped"
+        names = ("check", "production_audit", "fly_operation", "dependabot_automerge", "notify_failure")
+        valid = {(*s, skip, ok): fail for s in product((ok, fail), repeat=3) if fail in s}
+        valid[ok, ok, ok, skip, skip] = ok
+        self.assert_schedules("dependency_updates.yml", names, valid)
+        for states, outcome in valid.items():
+            jobs = [job(name, state) for name, state in zip(names, states)]
+            missing = [jobs[:i] + jobs[i + 1:] for i in range(len(jobs))]
+            for bad in (*missing, jobs + [jobs[-1]], jobs + [job("extra")]):
+                self.assertEqual(self.check([run(conclusion=outcome)], jobs=bad, workflow="dependency_updates.yml")[0], 1)
 
     def test_build_and_cleanup_failures_have_separate_reporting(self):
-        success, failure, skipped = "success", "failure", "skipped"
-        valid = {
-            (success, success, success): success,
-            (success, success, skipped): success,
-            (success, skipped, skipped): success,
-            (failure, skipped, skipped): failure,
-            (success, failure, skipped): failure,
-            (success, success, failure): failure,
-        }
-        options = dict(workflow="build_and_deploy.yml", name="rebuild_check")
-        for states in product((success, failure, skipped), repeat=3):
-            jobs = [job(name, state) for name, state in zip(("rebuild_check", "build", "deploy"), states)]
-            for conclusion, code in ((success, health.HEALTHY), (failure, health.TARGET_FAILED)):
-                expected = code if valid.get(states) == conclusion else health.UNHEALTHY
-                status, _ = self.check([run(conclusion=conclusion)], jobs=jobs, **options)
-                self.assertEqual(status, expected, (states, conclusion))
-        for jobs in ([job("rebuild_check")], [job("rebuild_check"), job("deploy", failure)]):
-            self.assertEqual(self.check([run(conclusion=failure)], jobs=jobs, age=60, **options)[0], health.UNHEALTHY)
-        options = dict(jobs=[job("cleanup", failure)], workflow="ghcr_cleanup.yml", name="cleanup")
-        self.assertEqual(self.check([run(conclusion=failure)], **options)[0], health.TARGET_FAILED)
-        stale = self.check([run(conclusion=failure)], **options, age=60, dispatches=[])
-        self.assertEqual(stale[0], health.STALE)
+        ok, fail, skip = "success", "failure", "skipped"
+        names = ("rebuild_check", "build", "deploy")
+        self.assert_schedules("build_and_deploy.yml", names, {
+            (ok, ok, ok): ok, (ok, ok, skip): ok, (ok, skip, skip): ok,
+            (fail, skip, skip): fail, (ok, fail, skip): fail, (ok, ok, fail): fail,
+        })
+        for jobs in ([job("rebuild_check")], [job("rebuild_check"), job("deploy", fail)]):
+            options = dict(workflow="build_and_deploy.yml", name="rebuild_check", jobs=jobs, age=60)
+            self.assertEqual(self.check([run(conclusion=fail)], **options)[0], health.UNHEALTHY)
+        names = ("cleanup", "dependency_watchdog")
+        valid = {(ok, skip): ok, (fail, skip): fail}
+        for pair, window in ((names, ok), (names[::-1], skip)):
+            self.assert_schedules("ghcr_cleanup.yml", pair, valid)
+            current = {(*s, window): result for s, result in valid.items()}
+            self.assert_schedules("ghcr_cleanup.yml", (*pair, "registry_window"), current)
+        options = dict(workflow="ghcr_cleanup.yml", name="cleanup", jobs=[job("cleanup", fail), job(names[1], skip)])
+        self.assertEqual(self.check([run(conclusion=fail)], age=60, dispatches=[], **options)[0], health.STALE)
 
     def test_malformed_responses_fail_closed(self):
         for invalid in ("bad", run(id=True), run(id=0), run(status="mystery"), run(status=[]),
@@ -181,11 +184,9 @@ class AutomationHealthTest(unittest.TestCase):
 
     def test_api_errors_do_not_leak_command_output(self):
         failed = subprocess.CompletedProcess([], 1, stdout="", stderr="sensitive diagnostic")
-        with mock.patch.object(health.subprocess, "run", return_value=failed):
-            with self.assertRaisesRegex(health.HealthError, "request failed$"):
-                health.gh_api(TARGET)
-        with mock.patch.object(health.subprocess, "run", side_effect=subprocess.TimeoutExpired([], 20)):
-            with self.assertRaisesRegex(health.HealthError, "could not complete"):
+        for response, reason in ((failed, "request failed$"), (subprocess.TimeoutExpired([], 20), "could not complete")):
+            with mock.patch.object(health.subprocess, "run", side_effect=[response]), \
+                    self.assertRaisesRegex(health.HealthError, reason):
                 health.gh_api(TARGET)
 
     def test_invalid_invocation_is_rejected(self):

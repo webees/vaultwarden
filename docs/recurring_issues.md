@@ -218,14 +218,18 @@ skips the privileged job and verify the next Dependabot update separately.
 
 ### Scheduled Automation Convergence
 
-Run `50995834418` turned one failed validation into multiple alerts. Stop on a failed required check,
-a closed PR or changed head. Suppress secondary alerts only for established job failures. Missing,
-cancelled or malformed evidence fails the monitor. Both targets are checked even after the first fails.
-Only scheduled runs on `main` prove liveness. If none of the first 100 runs match the schedule
-and more pages exist, stop. An unseen run may still be active. `scripts/ci/automation_health.py`
-allows one recovery per stale interval. In `b9b972d` a manual drill could consume that retry.
-Ignore manual runs only when jobs prove maintenance ran and the dependency check was skipped.
-Recheck `tests/test_automation_health.py` when changing job names, conditions or pagination.
+Run `50995834418` turned a failed validation into multiple alerts. Stop waiting on a failed
+required check, a closed PR or a changed head. Check both targets independently. Suppress a
+duplicate alert only when the jobs explain the failure and any required notification succeeded.
+
+Only scheduled runs on `main` prove liveness. In `63cc687` a successful job could mask a
+contradictory one. `scripts/ci/automation_health.py` now checks the complete job set, including
+skips. Cleanup and watchdog runs are mutually exclusive. Older runs lack `registry_window`.
+
+Allow one recovery per stale interval. Stop if more pages exist but no schedule matches the
+first 100 runs. In `b9b972d` a manual drill could consume the retry. Ignore only verified maintenance
+with the dependency check skipped. Recheck `tests/test_automation_health.py` when jobs,
+conditions or pagination change.
 
 ### Image Promotion
 
