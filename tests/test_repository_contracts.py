@@ -65,22 +65,20 @@ def unbounded_gh_commands(workflow: str) -> list[str]:
 
 
 def python_cache_errors(workflow: str) -> list[str]:
-    errors = []
-    for expected in (
-        'PYTHONDONTWRITEBYTECODE: "1"',
-        "PYTHONPYCACHEPREFIX: /tmp/vaultwarden-pycache",
-        "TMPDIR: /tmp",
-        "git status --porcelain --untracked-files=all",
-    ):
-        if expected not in workflow:
-            errors.append(f"missing cache confinement: {expected}")
-    return errors
+    required = ('PYTHONDONTWRITEBYTECODE: "1"', "PYTHONPYCACHEPREFIX: /tmp/vaultwarden-pycache",
+                "TMPDIR: /tmp", "git status --porcelain --untracked-files=all")
+    return [f"missing cache confinement: {value}" for value in required if value not in workflow]
 
 
 def dependency_watchdog_errors(workflow: str) -> list[str]:
-    preamble, jobs = workflow.split("\njobs:\n", 1); cleanup, watchdog = jobs.split("\n  dependency_watchdog:\n", 1)
-    required = ("&& 'Nightly cleanup'", "    - cron: '55 */2 * * *'", "    - cron: '17 3 * * *'", "    if: github.event_name != 'schedule' || github.event.schedule == '17 3 * * *'", "scripts/ci/automation_health.py", "build_and_deploy.yml rebuild_check 691200", "dependency_updates.yml check 64800")
-    return [f"missing {value}" for value in required if value not in workflow] + ([] if not re.search(r"(?m)^concurrency:", preamble) and "      group: ghcr-registry" in cleanup and "      group: dependency-watchdog" in watchdog else ["concurrency must be job-scoped"])
+    required = (
+        "&& 'Nightly cleanup'", "    - cron: '55 */2 * * *'", "    - cron: '17 3 * * *'",
+        "    if: github.event_name != 'schedule' || github.event.schedule == '17 3 * * *'",
+        "scripts/ci/automation_health.py", "build_and_deploy.yml rebuild_check 691200", "dependency_updates.yml check 64800",
+    )
+    return [value for value in required if value not in workflow]
+
+
 def script_boundary_errors(dockerfile: str, dockerignore: str) -> list[str]:
     sources = set(re.findall(r"scripts/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", dockerfile))
     errors = ["Dockerfile copies CI-only scripts into the image"] if any(path.startswith("scripts/ci/") for path in sources) else []
@@ -421,13 +419,27 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertIn("group: fly-deploy", deploy)
         self.assertNotIn("group: ghcr-registry", deploy)
         self.assertIn("needs: registry_window", cleanup)
+        for expected in ("actions: write", 'gh workflow run "$workflow"',
+                         "Remove stale Actions artifacts and build caches", "actions/caches/"):
+            self.assertIn(expected, cleanup)
+        preamble, jobs = cleanup.split("\njobs:\n", 1)
+        nightly, watchdog = jobs.split("\n  dependency_watchdog:\n", 1)
+        self.assertNotRegex(preamble, r"(?m)^concurrency:")
+        self.assertIn("      group: ghcr-registry", nightly)
+        self.assertIn("      group: dependency-watchdog", watchdog)
         self.assertEqual(dependency_watchdog_errors(cleanup), [])
+        for value in ("Nightly cleanup", "55 */2", "17 3", "if: github.event_name != 'schedule'",
+                      "automation_health.py", "rebuild_check 691200", "check 64800"):
+            self.assertTrue(dependency_watchdog_errors(cleanup.replace(value, "")), value)
         self.assertLess(publish.index("id: guard"), publish.index("Promote the verified image"))
         self.assertIn("if: steps.guard.outputs.promote == 'true'", publish)
         self.assertIn("promote: ${{ steps.guard.outputs.promote }}", publish)
         self.assertIn("if: needs.build.outputs.promote == 'true'", deploy)
         self.assertIn("if: github.event_name == 'schedule'\n        continue-on-error: true", preflight)
-        self.assertIn('--display-title "Nightly cleanup" --max-age 172800', preflight)
+        verify = workflow_step_script(preflight, "Verify the nightly cleanup schedule")
+        self.assertIn("scripts/ci/automation_health.py", verify)
+        self.assertIn("--workflow ghcr_cleanup.yml --job cleanup", verify)
+        self.assertIn('--display-title "Nightly cleanup" --max-age 172800', verify)
         audit = workflow_step_script(dependency, "Verify scheduled automation health")
         self.assertIn('"Dependency watchdog" --max-age 64800', audit)
         self.assertIn('"Nightly cleanup" --max-age 172800', audit)
@@ -466,27 +478,8 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertIn('INDEX_DIGEST: ${{ steps.publish.outputs.digest }}', build)
         self.assertIn('grep -Fxq "index=$INDEX_DIGEST" <<< "$record"', build)
         self.assertIn("DOCKER_BUILD_RECORD_UPLOAD: false", build)
-        preflight = build[build.index("  rebuild_check:"):build.index("\n  build:")]
-        build_check = workflow_step_script(preflight, "Verify the nightly cleanup schedule")
-        self.assertIn("automation_health.py", build_check)
-        self.assertIn("--workflow ghcr_cleanup.yml", build_check)
-        self.assertIn("--job cleanup", build_check)
-        self.assertIn("--max-age 172800", build_check)
         failure_gate = "github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success'"
         self.assertIn(failure_gate, workflow)
-        maintenance = (ROOT / ".github/workflows/ghcr_cleanup.yml").read_text(encoding="utf-8")
-        self.assertIn("scripts/ci/automation_health.py", maintenance)
-        for expected in (
-            "dependency_watchdog:",
-            "actions: write",
-            "build_and_deploy.yml rebuild_check 691200",
-            "dependency_updates.yml check 64800",
-            'gh workflow run "$workflow"',
-            "Remove stale Actions artifacts and build caches",
-            "actions/caches/",
-        ):
-            self.assertIn(expected, maintenance)
-        self.assertTrue(not dependency_watchdog_errors(maintenance) and all(dependency_watchdog_errors(maintenance.replace(value, "", 1)) for value in ("&& 'Nightly cleanup'", "    - cron: '55 */2 * * *'", "    if: github.event_name != 'schedule' || github.event.schedule == '17 3 * * *'", "scripts/ci/automation_health.py", "build_and_deploy.yml rebuild_check 691200", "dependency_updates.yml check 64800")))
 
     def test_dependency_merge_waits_fail_fast_only_on_required_check(self) -> None:
         workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
@@ -722,24 +715,26 @@ esac
         started_case = subprocess.CompletedProcess([], 0, f"{started}\n{ended}0\n{passed}\n", "")
         interrupted_container, clean_exit_without_markers = subprocess.CompletedProcess([], 1, f"{started}\n", ""), subprocess.CompletedProcess([], 0, "", "")
 
-        def run_case(*results: subprocess.CompletedProcess[str]) -> tuple[mock.Mock, mock.Mock]:
-            suite = mock.Mock()
-            with mock.patch.object(runtime_smoke, "docker", side_effect=results) as docker_mock, mock.patch.object(runtime_smoke, "suite", suite), mock.patch("sys.stderr", io.StringIO()):
-                runtime_smoke.expect_shell("image", "true", "accepted", "rejected")
-            return suite, docker_mock
+        cases = (
+            ([interrupted_container, started_case], None),
+            ([failed_assertion], "rejected"),
+            ([interrupted_container] * 3, "rejected: shell case was interrupted after 3 attempts"),
+            ([clean_exit_without_markers], "rejected: shell case exited without lifecycle markers"),
+        )
+        for results, error in cases:
+            with self.subTest(error=error), mock.patch.object(runtime_smoke, "suite") as suite:
+                with mock.patch.object(runtime_smoke, "docker", side_effect=results) as docker_mock, mock.patch("sys.stderr", io.StringIO()):
+                    runtime_smoke.expect_shell("image", "true", "accepted", "rejected")
+                self.assertEqual(docker_mock.call_count, len(results))
+                (suite.bad if error else suite.ok).assert_called_once_with(error or "accepted")
+                (suite.ok if error else suite.bad).assert_not_called()
 
-        suite, docker_mock = run_case(interrupted_container, started_case)
-        self.assertEqual(docker_mock.call_count, 2); suite.ok.assert_called_once_with("accepted")
-        suite.bad.assert_not_called()
-        suite, docker_mock = run_case(failed_assertion)
-        self.assertEqual(docker_mock.call_count, 1); suite.ok.assert_not_called()
-        suite.bad.assert_called_once_with("rejected")
-        suite, docker_mock = run_case(*(interrupted_container,) * 3)
-        self.assertEqual(docker_mock.call_count, 3); suite.ok.assert_not_called()
-        suite.bad.assert_called_once_with("rejected: shell case was interrupted after 3 attempts")
-        suite, docker_mock = run_case(clean_exit_without_markers)
-        self.assertEqual(docker_mock.call_count, 1); suite.ok.assert_not_called()
-        suite.bad.assert_called_once_with("rejected: shell case exited without lifecycle markers")
+    def test_image_checks_reject_a_failed_container_without_output(self) -> None:
+        failed = subprocess.CompletedProcess([], 125, "", "")
+        with mock.patch.object(runtime_smoke, "docker", return_value=failed), mock.patch.object(runtime_smoke, "suite") as suite:
+            runtime_smoke.check_required_tools("image")
+            suite.bad.assert_called_once()
+            suite.ok.assert_not_called()
 
     def test_runtime_shell_rejects_an_intermediate_failure(self) -> None:
         def execute(*args, **_):

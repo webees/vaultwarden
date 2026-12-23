@@ -1264,48 +1264,17 @@ def check_security_headers(container: str) -> None:
 
 
 def check_required_tools(image: str) -> None:
-    """An apk edit that drops a tool only shows up at runtime, in production."""
-    # setsid gives every captured command its own session, so the timeout can
-    # signal the whole tree instead of the direct child BusyBox `timeout`
-    # reaches.
-    required = "bash caddy curl mail msmtp openssl restic setsid sqlite3 su-exec tini supercronic".split()
-    missing = docker(
-        "run",
-        "--rm",
-        "--entrypoint",
-        "sh",
-        image,
-        "-c",
-        'for tool in "$@"; do command -v "$tool" >/dev/null || echo "$tool"; done',
-        "sh",
-        *required,
-    ).stdout.split()
-    if missing:
-        suite.bad(f"missing from the image: {' '.join(missing)}")
-        suite.report()
-    suite.ok(f"the image carries every tool the stack runs ({' '.join(required)})")
-
-    removed = "tmux overmind".split()
-    present = docker(
-        "run",
-        "--rm",
-        "--entrypoint",
-        "sh",
-        image,
-        "-c",
-        'for tool in "$@"; do command -v "$tool" >/dev/null && echo "$tool"; done',
-        "sh",
-        *removed,
-        check=False,
-    ).stdout.split()
-    if present:
-        suite.bad(f"obsolete process-manager tools remain in the image: {' '.join(present)}")
-        suite.report()
-    leaked = docker("run", "--rm", "--entrypoint", "sh", image, "-c", 'test -e /scripts/ci && echo scripts/ci', check=False).stdout.strip()
-    if leaked:
-        suite.bad("CI-only scripts remain in the image")
-        suite.report()
-    suite.ok("the image omits obsolete process managers and CI-only scripts")
+    """Verify both sides of the runtime image boundary in one container."""
+    script = """
+        for tool in bash caddy curl mail msmtp openssl restic setsid sqlite3 su-exec tini supercronic; do
+            command -v "$tool" >/dev/null || { echo "missing $tool"; exit 1; }
+        done
+        for tool in tmux overmind; do
+            if command -v "$tool"; then exit 1; fi
+        done
+        test ! -e /scripts/ci && test ! -L /scripts/ci
+    """
+    expect_shell(image, script, "runtime tools present, CI and obsolete tools absent", "invalid image contents")
 
 
 def check_apk_stub(work: Path, image: str) -> None:

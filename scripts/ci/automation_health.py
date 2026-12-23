@@ -12,18 +12,9 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Callable, Sequence
 
-API_TIMEOUT_SECONDS = 20
 HEALTHY, UNHEALTHY, STALE, TARGET_FAILED = 0, 1, 3, 4
 ACTIVE_STATUSES = ("queued", "in_progress", "pending", "requested", "waiting")
 DEPENDENCY_JOBS = {"check", "production_audit", "fly_operation"}
-BUILD_OUTCOMES = {
-    ("success", "success", "success"): "success",
-    ("success", "success", "skipped"): "success",
-    ("success", "skipped", "skipped"): "success",
-    ("failure", "skipped", "skipped"): "failure",
-    ("success", "failure", "skipped"): "failure",
-    ("success", "success", "failure"): "failure",
-}
 
 
 class HealthError(ValueError):
@@ -32,7 +23,7 @@ class HealthError(ValueError):
 
 def gh_api(path: str) -> Any:
     try:
-        result = subprocess.run(["gh", "api", path], capture_output=True, timeout=API_TIMEOUT_SECONDS)
+        result = subprocess.run(["gh", "api", path], capture_output=True, timeout=20)
         if result.returncode:
             raise HealthError("GitHub API request failed")
         return json.loads(result.stdout)
@@ -46,7 +37,7 @@ def records(payload: object, key: str) -> list[dict]:
     items = payload.get(key) if isinstance(payload, dict) else None
     if not isinstance(items, list) or not all(isinstance(row, dict) for row in items):
         raise HealthError(f"invalid {key} response")
-    count = payload.get("total_count", len(items))
+    count = payload.get("total_count")
     if type(count) is not int or len(items) != (count if key == "jobs" else min(count, 100)):
         raise HealthError(f"inconsistent {key} count")
     return items
@@ -66,7 +57,7 @@ def timestamp(value: object) -> datetime:
     return parsed.replace(tzinfo=timezone.utc)
 
 
-def matching_runs(payload: object, display_title: str | None, event: str = "schedule"):
+def matching_runs(payload: object, display_title: str | None, event: str = "schedule", *, since=None):
     matches = {}
     for run in records(payload, "workflow_runs"):
         if not nonempty(run.get("event")):
@@ -85,36 +76,43 @@ def matching_runs(payload: object, display_title: str | None, event: str = "sche
         if type(run_id) is not int or run_id <= 0 or run_id in matches:
             raise HealthError("invalid or duplicate workflow run id")
         status, outcome = run.get("status"), run.get("conclusion", "")
-        if status == "completed" and not nonempty(outcome):
-            raise HealthError("invalid run conclusion")
-        if status != "completed" and (status not in ACTIVE_STATUSES or outcome is not None):
-            raise HealthError("invalid active run")
+        completed = status == "completed" and nonempty(outcome)
+        if not completed and (status not in ACTIVE_STATUSES or outcome is not None):
+            raise HealthError("invalid run status or conclusion")
         matches[run_id] = (timestamp(run.get("created_at")), run_id, outcome)
-    return sorted(matches.values(), reverse=True)
+    history = sorted(matches.values(), reverse=True)
+    if event == "workflow_dispatch" and payload["total_count"] > 100:
+        if not history or not since or history[-1][0] >= since:
+            raise HealthError("incomplete dispatch history")
+    return history if since is None else [row for row in history if row[0] >= since]
 
 
-def verified_jobs(payload, workflow: str, job: str, conclusion: str) -> bool:
+def verified_jobs(payload, workflow: str, job: str, conclusion: str, *, maintenance=False) -> bool:
     results = {}
     for item in records(payload, "jobs"):
         name, outcome = item.get("name"), item.get("conclusion")
-        if not nonempty(name) or name in results or item.get("status") != "completed":
+        if not nonempty(name) or name in results:
             return False
-        if outcome not in ("success", "failure", "skipped"):
+        if item.get("status") != "completed" or outcome not in ("success", "failure", "skipped"):
             return False
         results[name] = outcome
-    if results.get(job) not in ("success", "failure"):
+    required = DEPENDENCY_JOBS | {job} if workflow == "dependency_updates.yml" else {job}
+    if maintenance:
+        pair = results.get("fly_operation"), results.get("production_audit")
+        if results.get("check") != "skipped" or pair not in ((conclusion, "skipped"), ("skipped", conclusion)):
+            return False
+    elif any(results.get(key) not in ("success", "failure") for key in required):
         return False
     if workflow == "build_and_deploy.yml":
-        states = tuple(results.get(key) for key in ("rebuild_check", "build", "deploy"))
-        return len(results) == 3 and BUILD_OUTCOMES.get(states) == conclusion
-    required = DEPENDENCY_JOBS if workflow == "dependency_updates.yml" else ()
-    if any(results.get(key) not in ("success", "failure") for key in required):
-        return False
+        states = [results.get(key) for key in ("rebuild_check", "build", "deploy")]
+        while states and states[-1] == "skipped":
+            states.pop()
+        return len(results) == 3 and states[-1] == conclusion and all(s == "success" for s in states[:-1])
     failed = {name for name, result in results.items() if result == "failure"}
     if conclusion == "success":
         return not failed
-    if required:
-        return bool(failed) and failed <= required and results.get("notify_failure") == "success"
+    if workflow == "dependency_updates.yml":
+        return bool(failed) and failed <= DEPENDENCY_JOBS and results.get("notify_failure") == "success"
     return failed == {job}
 
 
@@ -147,11 +145,9 @@ def check_workflow(
         if schedules[0][0] > current:
             raise HealthError("scheduled run is in the future")
         completed = next((row for row in schedules if row[2] is not None), None)
-        if not completed:
-            return UNHEALTHY, f"{workflow} has no completed schedule"
-        created, run_id, conclusion = completed
-        if conclusion not in ("success", "failure"):
+        if not completed or completed[2] not in ("success", "failure"):
             return UNHEALTHY, f"{workflow} has no conclusive scheduled result"
+        created, run_id, conclusion = completed
         stale = (current - created).total_seconds() > max_age_seconds
         if stale and any(row[2] is None for row in schedules):
             return UNHEALTHY, f"{workflow} is active without a recent completion"
@@ -164,9 +160,13 @@ def check_workflow(
             return HEALTHY, f"{workflow} has a fresh successful {job} run"
 
     dispatches = api(f"{target}/runs?event=workflow_dispatch&branch=main&per_page=100")
-    for created, _, _ in matching_runs(dispatches, None, "workflow_dispatch"):
-        if not schedules or created >= schedules[0][0]:
-            return UNHEALTHY, f"{workflow} is stale and recovery was already dispatched on main"
+    since = schedules[0][0] if schedules else None
+    for created, run_id, outcome in matching_runs(dispatches, None, "workflow_dispatch", since=since):
+        if workflow == "dependency_updates.yml" and created <= current and outcome in ("success", "failure"):
+            jobs = api(f"{actions}/runs/{run_id}/jobs?per_page=100")
+            if verified_jobs(jobs, workflow, job, outcome, maintenance=True):
+                continue
+        return UNHEALTHY, f"{workflow} recovery already dispatched or not verifiable on main"
     return STALE, f"{workflow} has no recent scheduled run"
 
 
@@ -180,8 +180,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     try:
         status, message = check_workflow(**vars(parser.parse_args(arguments)))
     except HealthError as error:
-        print(f"automation health: {error}", file=sys.stderr)
-        return UNHEALTHY
+        status, message = UNHEALTHY, f"automation health: {error}"
     print(message, file=sys.stderr if status else sys.stdout)
     return status
 

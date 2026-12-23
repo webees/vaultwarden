@@ -152,7 +152,8 @@ Authority: `tests/test_repository_contracts.py:script_boundary_errors`.
 
 Mutation control: `tests/test_repository_contracts.py:test_script_boundary_mutation_detects_ci_copy`.
 
-Regression gate: check the copy paths, ignore rules and contents of the built image.
+Regression gate: check copy paths and ignore rules. Require a successful container exit with proof
+that runtime tools exist and CI scripts are absent. Empty output alone used to pass both exclusions.
 
 ## Simplification Rule
 
@@ -188,8 +189,10 @@ skips the privileged job and verify the next Dependabot update separately.
 Run `50995834418` turned one failed validation into multiple alerts. Stop on a failed required check,
 a closed PR or changed head. Suppress secondary alerts only for established job failures. Missing,
 cancelled or malformed evidence fails the monitor. Both targets are checked even after the first fails.
-Only natural main schedules prove liveness. A newer dispatch consumes the recovery attempt until a
-new schedule arrives. See `tests/test_automation_health.py` and `tests/test_repository_contracts.py`.
+Only scheduled runs on `main` prove liveness. In `b9b972d` a manual drill could block recovery.
+For stale schedules, `scripts/ci/automation_health.py` allows one recovery. Ignore a manual run
+only if its jobs prove that it ran maintenance and skipped the dependency check. Recheck this
+rule in `tests/test_automation_health.py` when the workflow's job names or conditions change.
 
 ### Image Promotion
 
