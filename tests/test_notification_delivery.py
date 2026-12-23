@@ -172,9 +172,7 @@ class NotificationDeliveryTest(unittest.TestCase):
 
 class SmtpSinkBindingTest(unittest.TestCase):
     def test_the_test_sink_binds_to_loopback_by_default(self) -> None:
-        args = smtp_sink.parse_args([
-            "--cert", "cert.pem", "--key", "key.pem", "--out", "message.txt", "--ready", "port.txt",
-        ])
+        args = smtp_sink.parse_args(["--cert", "cert", "--key", "key", "--out", "message", "--ready", "port"])
         self.assertEqual(args.bind, "127.0.0.1")
         self.assertEqual(smtp_sink.create_tls_context().minimum_version, ssl.TLSVersion.TLSv1_2)
 
@@ -193,11 +191,11 @@ class SmtpSinkBindingTest(unittest.TestCase):
             with socket.create_server(("127.0.0.1", 0)) as server, ThreadPoolExecutor(1) as pool:
                 server.settimeout(5)
                 delivery = pool.submit(smtp_sink.serve, server, server_tls, output)
-                host, port = server.getsockname()
-                with smtplib.SMTP(host, port, local_hostname="localhost", timeout=5) as client:
+                with smtplib.SMTP(*server.getsockname(), local_hostname="localhost", timeout=5) as client:
                     self.check_delivery(client, client_tls, output)
                 delivery.result(timeout=5)
-            self.assertEqual(output.read_text(encoding="utf-8"), "To: ops@example.com\nSubject: alert\n\n.first\n")
+            expected = "To: other@example.com, ops@example.com\nSubject: alert\n\n.first\n"
+            self.assertEqual(output.read_text(encoding="utf-8"), expected)
 
     def check_delivery(self, client: smtplib.SMTP, context: ssl.SSLContext, output: Path) -> None:
         client.ehlo()
@@ -210,8 +208,8 @@ class SmtpSinkBindingTest(unittest.TestCase):
         client.ehlo()
         self.assertFalse(client.has_extn("starttls"))
         self.assertTrue(client.has_extn("auth"))
-        self.assertEqual(client.docmd("STARTTLS")[0], 503)
-        self.assertEqual(client.docmd("DATA")[0], 503)
+        for command in ("STARTTLS", "DATA"):
+            self.assertEqual(client.docmd(command)[0], 503)
         self.assertEqual(client.mail("from@example.com")[0], 530)
         self.assertEqual(client.docmd("AUTH PLAIN")[0], 334)
         self.assertEqual(client.docmd("invalid")[0], 535)
@@ -224,19 +222,23 @@ class SmtpSinkBindingTest(unittest.TestCase):
         self.assertEqual(client.mail("from@example.com")[0], 250)
         self.assertEqual(client.rset()[0], 250)
         self.assertEqual(client.rcpt("ops@example.com")[0], 503)
-        message = "To: ops@example.com\r\nSubject: alert\r\n\r\n.first"
-        for invalid in (
-            "missing headers",
-            message.replace("ops@", "other@"),
-            message.replace("alert", ""),
-            message.replace("alert", "alert\r\nSubject: second"),
-            message.replace(".first", ""),
+        address, other = "ops@example.com", "other@example.com"
+        message = f"To: {address}\r\nSubject: alert\r\n\r\n.first"
+        repeated = message.replace(address, f"{address}, {address}")
+        for envelope, invalid in (
+            (address, "missing headers"), (address, message.replace(address, other)),
+            (address, message.replace("alert", "")), (address, message.replace(".first", "")),
+            (address, message.replace("alert", "alert\r\nSubject: second")),
+            ([address, address], message), (address, f"To: {address}\r\n{message}"),
+            (address, repeated), ([address, address], repeated),
+            ([address, other], f"To: {other}\r\n{message}"),
         ):
             with self.assertRaises(smtplib.SMTPDataError) as error:
-                client.sendmail("from@example.com", "ops@example.com", invalid)
+                client.sendmail("from@example.com", envelope, invalid)
             self.assertEqual(error.exception.smtp_code, 554)
             self.assertFalse(output.exists())
-        client.sendmail("from@example.com", "ops@example.com", message)
+        valid = message.replace(address, f"{other}, {address}")
+        self.assertEqual(client.sendmail("from@example.com", [address, other], valid), {})
         for command in ("MAIL FROM:<from@example.com>", "RCPT TO:<ops@example.com>", "DATA"):
             self.assertEqual(client.docmd(command)[0], 503)
 

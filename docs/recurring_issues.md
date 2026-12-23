@@ -291,8 +291,10 @@ missed the empty body. `restic.sh:notify_rare` sends the operation label before 
 and records only the mailer's exit status. `tests/runtime_smoke.py:check_smtp_delivery` checks
 the envelope, headers and body over STARTTLS for a test and a failed maintenance task.
 
-The sink in `be5aca2` accepted mail even when the client omitted authentication. Require the
-synthetic identity after TLS. `SmtpSinkBindingTest` checks rejection, retry and envelope reset.
+The test sink accepted unauthenticated mail in `be5aca2` and hid duplicate recipients by using
+sets in `079d50b`. Require the synthetic login after TLS. Each address must appear once in the
+envelope and once in a single `To` header, in any order. `SmtpSinkBindingTest` checks rejection,
+retry and envelope reset.
 
 Run `40983432496` corrupted JSON by masking an identifier before parsing. Require HTTP 200 and a
 true top-level boolean on the raw response. Never print a raw response. Test malformed and nested
