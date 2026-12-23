@@ -60,20 +60,21 @@ Regression gate: check numeric forms, ports, label limits, whitespace, duplicate
 
 History: `35f6371` through `eba14c9` addressed unsafe swaps. After `10fc593` and `0a43c8d`, a moving
 `latest` could select different snapshots for sizing and restoration. A previous backup on disk
-could also hide a missing database in the selected snapshot.
+could also hide a missing database. In `b9b972d`, an invalid key passed the file check and an
+interrupted copy could pair live data with a restored key before the restart marker existed.
 
-Final decision: resolve one full ID after repository access. Size and stage it in an empty directory.
-Start the drill with a clean environment, private scratch storage, loopback and registration disabled.
-Check the SQLite copy and required tables before upload, drill startup or a pending swap. Use
-`query_only` on copies because the image's SQLite CLI can skip CHECK constraints under `-readonly`.
+Final decision: resolve one full ID and check capacity at the destination. Check the RSA key,
+configuration and SQLite copy. Use `query_only` because this CLI can skip CHECK constraints under
+`-readonly`. Drills cold boot a private copy with a sentinel and loopback only. Confirmed restores
+publish a directory on the volume. Only startup may replace live entries. Undo incomplete moves
+before retrying and refuse to start on failure. Keep file markers compatible with older images.
 
-Authority: `scripts/container/restic.sh:restore`, `scripts/container/restic.sh:restore_test` and
-`scripts/container/entrypoint/restore.sh:check_database`.
+Authority: `scripts/container/restic.sh:restore_test` and `scripts/container/entrypoint/restore.sh:apply_staged_restore`.
 
 Mutation control: `tests/runtime_smoke.py:check_snapshot_argument_boundaries` redirects only a stub restore.
 
-Regression gate: reject ambiguous IDs, bad sizes, incomplete databases, live database files and sidecars.
-Exercise failed swaps and compare the installed copy and status marker after a real local restore.
+Regression gate: `check_restore_commit` interrupts publication and installation, checks the old files
+and retries after restart. Reject corrupt keys, malformed configuration and unsafe SQLite paths.
 
 ## State And Process Supervision
 
