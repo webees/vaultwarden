@@ -192,7 +192,7 @@ class CloudflareRangeSyncTest(unittest.TestCase):
 
     def test_cloudflare_truncation_mutation_allows_unsafe_update(self) -> None:
         inputs = (upstream(IPV4[:9]), upstream(IPV6_ALL))
-        self.assert_rejected(*inputs, "below minimum 10")
+        self.assert_rejected(*inputs, "IPv4: 9 ranges is below minimum 10")
         mutated = load_mutated_module(SCRIPT, "if len(ipv4) < MIN_IPV4_RANGES:", "if False:")
         result = mutated.sync_ranges(self.path, *inputs)
         self.assertTrue(result.changed)
@@ -202,7 +202,6 @@ class CloudflareRangeSyncTest(unittest.TestCase):
     def test_truncated_but_valid_lists_fail_closed(self) -> None:
         for ipv4, ipv6, message in (
             (IPV4[:9], IPV6, "IPv4: 9 ranges is below minimum 10"),
-            (IPV4[:9], IPV6_ALL, "IPv4: 9 ranges is below minimum 10"),
             (IPV4, IPV6[:4], "IPv6: 4 ranges is below minimum 5"),
             (MORE_IPV4, IPV6[:4], "IPv6: 4 ranges is below minimum 5"),
             (IPV4[:10], IPV6[:5] + IPV6_ALL[7:], "19 ranges is below minimum 20"),

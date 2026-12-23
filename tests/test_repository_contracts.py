@@ -21,9 +21,14 @@ import tracemalloc
 import unittest
 from unittest import mock
 
-from tests import performance, runtime_smoke
-from tests.test_fly_operation import IMAGE, RELEASE, STATUS
-from tests.test_recurring_gate import scan_for_sensitive_data
+if __package__:
+    from . import performance, runtime_smoke
+    from .test_fly_operation import IMAGE, RELEASE, STATUS
+    from .test_recurring_gate import scan_for_sensitive_data
+else:
+    import performance, runtime_smoke
+    from test_fly_operation import IMAGE, RELEASE, STATUS
+    from test_recurring_gate import scan_for_sensitive_data
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +36,7 @@ DIGEST = "sha256:" + "a" * 64
 
 
 def run(*args: str, cwd: Path = ROOT, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, check=False)
+    return subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, timeout=30)
 
 
 def write_executable(path: Path, body: str) -> None:
@@ -62,12 +67,6 @@ def unbounded_gh_commands(workflow: str) -> list[str]:
     ]
 
 
-def python_cache_errors(workflow: str) -> list[str]:
-    required = ('PYTHONDONTWRITEBYTECODE: "1"', "PYTHONPYCACHEPREFIX: /tmp/vaultwarden-pycache",
-                "TMPDIR: /tmp", "git status --porcelain --untracked-files=all")
-    return [f"missing cache confinement: {value}" for value in required if value not in workflow]
-
-
 def dependency_watchdog_errors(workflow: str) -> list[str]:
     required = (
         "&& 'Nightly cleanup'", "    - cron: '55 */2 * * *'", "    - cron: '17 3 * * *'",
@@ -90,9 +89,7 @@ def workflow_step_script(workflow: str, name: str) -> str:
 
 class DependencyResolverTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        self.repo = Path(self.temp.name)
+        self.repo = Path(self.enterContext(tempfile.TemporaryDirectory()))
         (self.repo / "scripts" / "ci").mkdir(parents=True)
         shutil.copy2(ROOT / "scripts/ci/dependencies.sh", self.repo / "scripts/ci/dependencies.sh")
         (self.repo / "Dockerfile").write_text(
@@ -105,10 +102,8 @@ class DependencyResolverTest(unittest.TestCase):
         )
         self.bin = self.repo / "bin"
         self.bin.mkdir()
-        self.env = os.environ.copy()
-        self.env["PATH"] = f"{self.bin}:{self.env['PATH']}"
         self.output = self.repo / "output"
-        self.env["GITHUB_OUTPUT"] = str(self.output)
+        self.env = os.environ | {"PATH": f"{self.bin}:{os.environ['PATH']}", "GITHUB_OUTPUT": str(self.output)}
         self.output.write_text("", encoding="utf-8")
 
     def _git(self, *args: str) -> None:
@@ -380,11 +375,12 @@ class RepositoryHygieneTest(unittest.TestCase):
         mutated = next(text for text in workflows.values() if "timeout 30 gh api" in text)
         self.assertTrue(unbounded_gh_commands(mutated.replace("timeout 30 gh api", "gh api", 1)))
 
-    def test_validation_keeps_python_cache_outside_the_repository(self) -> None:
+    def test_validation_isolates_python_and_keeps_cache_outside_the_repository(self) -> None:
         workflow = (ROOT / ".github/workflows/validate.yml").read_text(encoding="utf-8")
-        self.assertEqual(python_cache_errors(workflow), [])
-        weakened = workflow.replace("PYTHONPYCACHEPREFIX: /tmp/vaultwarden-pycache", "PYTHONPYCACHEPREFIX: .", 1)
-        self.assertTrue(python_cache_errors(weakened))
+        for setting in ('PYTHONDONTWRITEBYTECODE: "1"', "PYTHONPYCACHEPREFIX: /tmp/vaultwarden-pycache",
+                        "TMPDIR: /tmp", "git status --porcelain --untracked-files=all",
+                        "python3 -IB -m unittest discover -s tests -p 'test_*.py'"):
+            self.assertIn(setting, workflow)
 
     def test_documentation_changes_do_not_trigger_production_builds(self) -> None:
         workflow = (ROOT / ".github/workflows/build_and_deploy.yml").read_text(encoding="utf-8"); ignore = workflow.split("    paths-ignore:\n", 1)[1].split("  schedule:\n", 1)[0]
@@ -811,8 +807,6 @@ esac
         self.assertNotIn("eval ", restic)
         self.assertEqual(restic.count(post_trim_guard), 1)
         self.assertNotIn('trim_logs || warning=" (log trim failed)"', restic)
-        with self.assertRaises(AssertionError):
-            self.assertEqual(restic.replace(post_trim_guard, "    trim_logs || :", 1).count(post_trim_guard), 1)
         decisions = (ROOT / "docs/recurring_issues.md").read_text(encoding="utf-8")
         for section in ("Bounded Diagnostics", "Outbound Network Bounds", "Status writes are atomic or fail without truncating", "Runtime Harness Lifecycle", "Absence of a supported timeout command fails closed", "Documentation-only commits stay outside production builds", "Simplification Rule"): self.assertIn(section, decisions)
         self.assertNotIn('printf \'%s\' "$body" > "$STATUS_FILE"', restic)

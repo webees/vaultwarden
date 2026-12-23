@@ -13,8 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts/ci"))
-import automation_health as health
+with mock.patch.object(sys, "path", [str(ROOT / "scripts/ci"), *sys.path]):
+    import automation_health as health
 
 NOW = datetime(2026, 10, 29, 12, 0, tzinfo=timezone.utc)
 TITLE = "Dependency watchdog"

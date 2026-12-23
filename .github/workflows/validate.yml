@@ -39,7 +39,7 @@ jobs:
           shellcheck "${shell_files[@]}"
           mapfile -d '' python_files < <(find scripts -type f -name '*.py' -print0)
           python3 -m py_compile "${python_files[@]}" tests/*.py
-          python3 -m unittest discover -s tests -p 'test_*.py'
+          python3 -IB -m unittest discover -s tests -p 'test_*.py'
 
       # Parse every workflow, composite action and fly.toml.
       - name: Workflow, action and fly.toml syntax

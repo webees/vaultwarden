@@ -21,7 +21,7 @@ The [Validate workflow](.github/workflows/validate.yml) also checks workflow syn
 shellcheck scripts/container/*.sh scripts/container/entrypoint/*.sh
 shellcheck scripts/ci/*.sh
 PYTHONPYCACHEPREFIX="${TMPDIR:-/tmp}/vaultwarden-pycache" python3 -m py_compile scripts/ci/*.py tests/*.py
-PYTHONDONTWRITEBYTECODE=1 TMPDIR=/tmp python3 -m unittest discover -s tests -p 'test_*.py'
+TMPDIR=/tmp python3 -IB -m unittest discover -s tests -p 'test_*.py'
 docker build --tag vaultwarden:local .
 PYTHONDONTWRITEBYTECODE=1 TMPDIR=/tmp python3 tests/runtime_smoke.py vaultwarden:local
 PYTHONDONTWRITEBYTECODE=1 TMPDIR=/tmp python3 tests/performance.py vaultwarden:local

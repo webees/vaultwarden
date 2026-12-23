@@ -170,6 +170,12 @@ Mutation control: `tests/test_recurring_gate.py:test_contract_mutation_removes_a
 
 Regression gate: removing a decision, implementation reference or required field must fail the suite.
 
+### Test Discovery
+
+The package imports in `1180192` and `0b62eb3` relied on the project root being on Python's search
+path. An installed `tests` package could hide local helpers. Run discovery with `python3 -IB` and
+`-s tests`. Resolve siblings locally and scope changes to `sys.path` to the import.
+
 ### Published Package Probe
 
 After `f64c7ef`, `7854f9f` dropped the failure check. Even after `88f262e`, an empty stream could
