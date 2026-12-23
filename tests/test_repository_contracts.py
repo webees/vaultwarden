@@ -280,14 +280,28 @@ else:
 
     def test_apk_and_rebuild_decisions_fail_closed(self) -> None:
         write_executable(self.bin / "timeout", "#!/bin/sh\nshift 3\nexec \"$@\"\n")
-        write_executable(self.bin / "docker", '#!/bin/sh\nprintf "%s\\n" "$APK_ROWS"\n')
-        for rows in ("unexpected output", "bad apk row", "zlib-1.0-r0 < 1.1-r0\ntruncated"):
-            self.env["APK_ROWS"] = rows
+        write_executable(self.bin / "docker", '#!/bin/sh\nprintf "%s\\n" "$APK_ROWS"\nexit "$APK_EXIT"\n')
+        indexes = "v1 [repo/main]\nv1 [repo/community]\nAPK_TABLE\n"
+        header = "Installed: Available:\n"
+        row = "zlib-1.0-r0 < 1.1-r0\n"
+        for rows in ("", "APK_EOF", header, header + row, "unexpected output", "bad apk row",
+                     header + row + "truncated\nAPK_EOF", header + "bad apk row\nAPK_EOF", header + "APK_EOF\nAPK_EOF"):
+            self.env.update(APK_ROWS=indexes + rows, APK_EXIT="0")
             self.assertNotEqual(self._deps("apk", "image").returncode, 0, rows)
             self.assertEqual(self.output.read_text(), "")
-        for rows, count in (("", 0), ("Installed: Available:\nzlib-1.0-r0 < 1.1-r0", 1), ("zlib 1.0-r0 1.1-r0", 1)):
-            self.env["APK_ROWS"] = rows
+        build = (ROOT / ".github/workflows/build_and_deploy.yml").read_text()
+        decide = workflow_step_script(build, "Decide whether a scheduled rebuild is needed")
+        self.env.update(GITHUB_EVENT_NAME="schedule", REGISTRY="registry.invalid", IMAGE_NAME="test", APK_ROWS=indexes + header + "APK_EOF")
+        self._check_step_codes(decide, "APK_EXIT", {"125": 1})
+        self._check_step_codes(decide, "APK_ROWS", {indexes.replace(repo, "") + header + "APK_EOF": 1 for repo in ("main", "community")})
+        self.assertEqual(self.output.read_text(), "")
+        for rows, count in ((header, 0), (header + row, 1), ("zlib 1.0-r0 1.1-r0\n", 1)):
+            self.env.update(APK_ROWS=indexes + rows + "APK_EOF", APK_EXIT="0")
             self.output.write_text("")
+            self.assertEqual(self._deps("apk", "image", "--count", check=True).stdout, f"{count}\n")
+            self.assertEqual(self.output.read_text(), "")
+            self._check_step_codes(decide, "APK_EXIT", {"0": 0})
+            self.assertEqual(self.output.read_text(), f"needed={str(count > 0).lower()}\n")
             self.assertIn(f"upgradable packages: {count}", self._deps("apk", "image", check=True).stdout)
             self.assertIn(f"count={count}", self.output.read_text().splitlines())
         for base, published, code in (
@@ -309,10 +323,21 @@ else:
         write_executable(self.bin / "timeout", "#!/bin/sh\nexit 42\n")
         self.env.update(GITHUB_REPOSITORY="owner/repository", APK_COUNT="0")
         self._check_step_codes(rebuild, "PUBLISHED_APK_COUNT", {"bad": 2, "": 2, "0": 0, "1": 42})
-        verify = workflow_step_script((workflows / "build_and_deploy.yml").read_text(), "Assert no pending package upgrades")
-        write_executable(self.repo / "scripts/ci/dependencies.sh", '#!/bin/sh\nprintf "upgradable packages: %s\\n" "$COUNT"\n')
-        self.env.update(REGISTRY="registry.invalid", IMAGE_NAME="test", DIGEST=DIGEST)
-        self._check_step_codes(verify, "COUNT", {"bad": 1, "": 1, "0": 0, "1": 1, "1\nupgradable packages: 0": 1})
+        build = (workflows / "build_and_deploy.yml").read_text()
+        verify = workflow_step_script(build, "Assert no pending package upgrades")
+        decide = workflow_step_script(build, "Decide whether a scheduled rebuild is needed")
+        self.assertIn("needs: rebuild_check", build)
+        self.assertIn("needs.rebuild_check.outputs.needed == 'true'", build)
+        self.env.update(GITHUB_EVENT_NAME="schedule", REGISTRY="registry.invalid", IMAGE_NAME="test", DIGEST=DIGEST)
+        stub = '#!/bin/sh\n[ "$3" = --count ] || exit 42\nprintf "%s\\n" "$COUNT"\n'
+        write_executable(self.repo / "scripts/ci/dependencies.sh", stub)
+        invalid = {"bad": 1, "": 1, "1\n0": 1, "1\nupgradable packages: 0": 1}
+        self._check_step_codes(verify, "COUNT", {**invalid, "0": 0, "1": 1})
+        self._check_step_codes(decide, "COUNT", invalid)
+        self.assertEqual(self.output.read_text(), "")
+        self.env["GITHUB_EVENT_NAME"] = "push"
+        self._check_step_codes(decide, "COUNT", {"bad": 0})
+        self.assertEqual(self.output.read_text(), "needed=true\n")
 
     def test_published_package_probe_script_fails_closed(self) -> None:
         workflow = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
@@ -561,24 +586,7 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout.count("its own workflow reports the root cause"), 2)
 
-    def test_scheduled_automation_skips_idle_rebuilds_and_closes_stale_bots(self) -> None:
-        build = (ROOT / ".github/workflows/build_and_deploy.yml").read_text(encoding="utf-8")
-        preflight = workflow_step_script(build, "Decide whether a scheduled rebuild is needed")
-        self.assertTrue("needs: rebuild_check" in build and "needs.rebuild_check.outputs.needed == 'true'" in build)
-        with tempfile.TemporaryDirectory() as temporary:
-            root, binary = Path(temporary), Path(temporary) / "bin"; binary.mkdir()
-            output, packages = root / "output", root / "packages"
-            write_executable(binary / "timeout", '#!/bin/sh\nshift 3\nexec "$@"\n')
-            write_executable(binary / "docker", '#!/bin/sh\ncat "$PACKAGE_FIXTURE"\n')
-            env = os.environ | {"PATH": f"{binary}:{os.environ['PATH']}", "GITHUB_EVENT_NAME": "schedule", "GITHUB_OUTPUT": str(output), "REGISTRY": "ghcr.io", "IMAGE_NAME": "owner/repository", "PACKAGE_FIXTURE": str(packages)}
-            for fixture, needed in (("", "false"), ("zlib 1.0-r0 1.0-r1\n", "true")):
-                with self.subTest(packages=needed):
-                    output.write_text("", encoding="utf-8"); packages.write_text(fixture, encoding="utf-8")
-                    result = run("/bin/bash", "-c", preflight, cwd=ROOT, env=env)
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertIn(f"needed={needed}", output.read_text(encoding="utf-8"))
-            write_executable(binary / "docker", "#!/bin/sh\nexit 1\n")
-            self.assertNotEqual(run("/bin/bash", "-c", preflight, cwd=ROOT, env=env).returncode, 0)
+    def test_scheduled_automation_closes_stale_bots(self) -> None:
         dependencies = (ROOT / ".github/workflows/dependency_updates.yml").read_text(encoding="utf-8")
         cleanup = workflow_step_script(dependencies, "Close stale automated pull requests")
         with tempfile.TemporaryDirectory() as temporary:

@@ -169,8 +169,11 @@ Regression gate: removing a decision, implementation reference or required field
 
 ### Published Package Probe
 
-After `f64c7ef`, `7854f9f` dropped the failure check. Require a successful package probe and numeric
-counts. The repository tests remove that check and simulate broken and truncated package output.
+After `f64c7ef`, `7854f9f` dropped the failure check. Even after `88f262e`, an empty stream could
+look like zero updates. `scripts/ci/dependencies.sh apk` requires both Alpine indexes (`main` and
+`community`), a complete version table and a successful exit. Build decisions read `--count`.
+`tests/test_repository_contracts.py` covers truncated results. `tests/runtime_smoke.py` exercises
+a failed refresh and a missing repository list in isolated containers.
 
 ### Dependabot Auto-Merge Trust
 

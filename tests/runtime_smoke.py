@@ -1278,27 +1278,25 @@ def check_required_tools(image: str) -> None:
 
 
 def check_apk_stub(work: Path, image: str) -> None:
-    """A failed `apk update` must not read as "nothing to upgrade"."""
-    stub_image = f"deps-apk-stub-{os.getpid()}"
-    stub_container = f"deps-apk-stub-{os.getpid()}"
-    images.append(stub_image)
-    stub = work / "apk-stub.sh"
-    stub.write_text('#!/bin/sh\ncase "$1" in\n  update) exit 1 ;;\n  version) exit 0 ;;\n  *) exec /sbin/apk.real "$@" ;;\nesac\n')
-    docker("run", "--detach", "--name", stub_container, image, "sleep", "60")
-    containers.append(stub_container)
-    exec_in(stub_container, "mv", "/sbin/apk", "/sbin/apk.real")
-    docker("cp", str(stub), f"{stub_container}:/sbin/apk")
-    exec_in(stub_container, "chmod", "+x", "/sbin/apk")
-    docker("commit", "--change", "ENTRYPOINT []", stub_container, stub_image)
-    docker("rm", "--force", "--volumes", stub_container)
-    containers.remove(stub_container)
-
-    result = run(str(REPO_ROOT / "scripts" / "ci" / "dependencies.sh"), "apk", stub_image, check=False)
-    if result.returncode == 0:
-        suite.bad("dependencies.sh apk reported success although apk update failed")
-        print(combined(result), file=sys.stderr)
-        suite.report()
-    suite.ok("dependencies.sh apk fails loudly when the index refresh fails")
+    """A failed refresh or an empty repository list cannot prove the image is current."""
+    stub = work / "apk-stub"
+    for target, content, expected in (
+        ("/sbin/apk", "#!/bin/sh\nexit 1\n", "apk update failed"),
+        ("/etc/apk/repositories", "", "missing apk index"),
+    ):
+        stub.write_text(content)
+        stub.chmod(0o755)
+        name = f"deps-{Path(target).name}-{os.getpid()}"
+        docker("create", "--name", name, image)
+        containers.append(name)
+        docker("cp", str(stub), f"{name}:{target}")
+        docker("commit", name, name)
+        images.append(name)
+        result = run(str(REPO_ROOT / "scripts/ci/dependencies.sh"), "apk", name, check=False)
+        if result.returncode == 1 and expected in result.stderr.splitlines() and not result.stdout:
+            suite.ok(f"package probe rejected {expected}")
+        else:
+            suite.bad(f"package probe did not report {expected}")
 
 
 def check_smtp_delivery(work: Path, image: str) -> None:
@@ -1737,8 +1735,6 @@ def main() -> int:
         return 1
     suite.ok("/alive responded through Caddy")
 
-    # Caddy decides who may reach the app and who the client is; both are
-    # security controls, and neither was asserted anywhere.
     check_host_whitelist(container)
     check_client_ip(container)
     check_admin_access_boundary(container)
