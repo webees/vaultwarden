@@ -250,6 +250,11 @@ child from `dependencies.sh manifest` for both its upgrade probe and package inv
 Smoke-test amd64 before promoting the index. Check the index and child again before deployment.
 `test_package_count_workflow_gates` checks both references. Promotion tests vary each digest.
 
+At `82734d2` an incomplete run list or missing build job could let a retry replace `latest`.
+Bind the run number to its ID, commit and event on `main`. A newer push or manual run takes
+precedence. Only a successful schedule with a verified skipped build lets the retry proceed.
+Keep the promotion guard and `test_build_order_requires_complete_evidence` aligned if jobs change.
+
 ### Documentation-only commits stay outside production builds
 
 Keep documentation, CI scripts and tests in the build ignore list. Include runtime inputs and
