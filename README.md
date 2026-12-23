@@ -77,7 +77,7 @@ fly releases --image --app "$FLY_APP" &&
 
 Each hour, `backup` runs at minute 17, `check-disk` at 35 and `check-freshness` at 45.
 On day one of each month, `verify` runs at 03:30 and `restore-test` at 04:30 (`Asia/Shanghai`).
-`backup`, `verify` and `restore-test` wait up to `RESTIC_QUICK_TIMEOUT` for the lock. Exit 3 means busy.
+`backup`, `verify`, `snapshots` and `restore-test` wait up to `RESTIC_QUICK_TIMEOUT` for the shared lock. Exit 3 means busy.
 
 Before upload, `backup` checks `/data/db.sqlite3` and validates `/data/rsa_key.pem` with OpenSSL. It creates
 `/data/backup.bak` with SQLite `.backup` and checks the copy's integrity and Vaultwarden schema.

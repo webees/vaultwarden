@@ -364,7 +364,7 @@ output="$(
 printf '%s\n' "$output"
 [ "$rc" -eq 2 ] || exit 1
 printf '%s\n' "$output" | grep -Fq 'Cannot create /data/restic-logs/backup.lock' || exit 1
-if printf '%s\n' "$output" | grep -Fq 'Another backup is already running'; then
+if printf '%s\n' "$output" | grep -Fq 'Repository operation already running'; then
     exit 1
 fi
 [ "$(grep -c '^telegram$' /tmp/curl-calls)" -eq 1 ] && grep -Fq 'Task Failed: Cannot create backup lock (exit 2)' /tmp/telegram-args || exit 1
@@ -397,22 +397,36 @@ now=$(date +%s)
 exec 9>/data/restic-logs/backup.lock
 chown vaultwarden:vaultwarden /data/restic-logs/backup.lock
 flock -n 9
-for age in 0 600; do
-    printf 'state=running\nupdated_at=%s\nlast_success=%s\n' "$((now-age))" "$now" >"$status"
+for RESTIC_LOG_DIR in /data/restic-logs /data/custom-logs; do
+    export RESTIC_LOG_DIR
+    for age in 0 600; do
+        printf 'state=running\nupdated_at=%s\nlast_success=%s\n' "$((now-age))" "$now" >"$status"
+        cp "$status" /tmp/status
+        if [ "$age" = 0 ]; then expect_exit 0 check-freshness; else expect_exit 2 check-freshness; fi
+        cmp "$status" /tmp/status
+    done
+    printf 'state=running\nupdated_at=%s\nlast_success=%s\n' "$now" "$((now-600))" >"$status"
     cp "$status" /tmp/status
-    if [ "$age" = 0 ]; then expect_exit 0 check-freshness; else expect_exit 2 check-freshness; fi
+    for job in backup verify restore-test snapshots; do
+        RESTIC_QUICK_TIMEOUT=1 expect_exit 3 "$job"
+    done
+    RESTORE_CONFIRM=yes expect_exit 3 restore latest
+    expect_exit 2 check-freshness
     cmp "$status" /tmp/status
 done
-printf 'state=running\nupdated_at=%s\nlast_success=%s\n' "$now" "$((now-600))" >"$status"
-expect_exit 2 check-freshness
-for job in backup verify restore-test; do
-    RESTIC_QUICK_TIMEOUT=1 expect_exit 3 "$job"
-done
-RESTORE_CONFIRM=yes expect_exit 3 restore latest
+unset RESTIC_LOG_DIR
 [ ! -f /tmp/calls ]
 exec 9>&-
 expect_exit 2 check-freshness
 grep -qx state=failed "$status"
+# A custom log path must not bypass validation of the shared lock directory.
+mv /data/restic-logs /data/original
+ln -s /data/original /data/restic-logs
+RESTIC_LOG_DIR=/data/custom-logs expect_exit 2 snapshots
+grep -Fq 'Cannot create /data/restic-logs/backup.lock' /tmp/result
+[ ! -e /tmp/calls ]
+rm /data/restic-logs
+mv /data/original /data/restic-logs
 # Complete the suspended backup as the reader acquires the lock.
 printf 'state=running\nupdated_at=%s\nlast_success=1\n' "$now" >"$status"
 printf '%s\n' '#!/bin/sh' 'printf "state=ok\nlast_success=%s\n" "$(date +%s)" >/data/backup-status.txt' 'exec /usr/bin/flock "$@"' >/tmp/stub/flock
@@ -445,7 +459,13 @@ grep -qx state=failed "$status"
 grep -qx last_success=42 "$status"
 grep -Fq 'Cannot record backup completion state' /tmp/result
 printf '%s\n' '#!/bin/sh' 'if [ "$1" = check ]; then printf "state=ok\nlast_success=99\n" >/data/backup-status.txt; exit 2; fi' >/tmp/stub/restic
-expect_exit 2 verify
+su-exec vaultwarden mkdir /tmp/budget
+head -c 48 /dev/zero >/tmp/budget/old.log
+RESTIC_LOG_DIR=/tmp/budget RESTIC_LOG_MAX_BYTES=100 RESTIC_LOG_DIR_MAX_BYTES=100 \
+    TELEGRAM_BOT_TOKEN='123456:selftest' TELEGRAM_CHAT_ID='@selftest_channel' expect_exit 2 verify
+grep -Fxq 'Telegram notification sent' /tmp/result
+[ ! -e /tmp/budget/old.log ]
+grep -Fxq 'Telegram notification sent' /tmp/budget/*.log
 grep -qx last_success=99 "$status"
 for key in last_success=1 last_success= state= updated_at=; do
     printf 'state=ok\nupdated_at=%s\nlast_success=%s\n%s\n' "$now" "$now" "$key" >"$status"
@@ -487,12 +507,9 @@ grep -Fq 'Last successful backup was' /tmp/result
 def check_telegram_error_redaction(image: str) -> None:
     """Both Telegram credentials must stay out of the persistent run log."""
     script = r"""
-set -eu
-mkdir -p /data/restic-logs /tmp/stub
-chown -R vaultwarden:vaultwarden /data
-printf 'state=ok\nupdated_at=1\nlast_success=1\nmessage=stale\n' \
-    >/data/backup-status.txt
-chown vaultwarden:vaultwarden /data/backup-status.txt
+/entrypoint.sh true
+mkdir /tmp/stub
+printf 'state=ok\nupdated_at=1\nlast_success=1\nmessage=stale\n' >/data/backup-status.txt
 cat >/tmp/stub/curl <<'EOF'
 #!/bin/sh
 printf '%s\n' '{"ok":false,"description":"rejected 123456:selftest @selftest_channel"}'
@@ -504,18 +521,10 @@ PATH="/tmp/stub:$PATH" TELEGRAM_BOT_TOKEN='123456:selftest' \
     TELEGRAM_CHAT_ID='@selftest_channel' BACKUP_MAX_AGE=60 \
     /restic.sh check-freshness >/tmp/telegram-redaction.log 2>&1 || rc=$?
 [ "$rc" -eq 2 ]
-if grep -Fq '123456:selftest' /tmp/telegram-redaction.log; then
-    cat /tmp/telegram-redaction.log >&2
-    exit 1
-fi
-if grep -Fq '@selftest_channel' /tmp/telegram-redaction.log; then
-    cat /tmp/telegram-redaction.log >&2
-    exit 1
-fi
-if ! grep -Fq '<redacted>' /tmp/telegram-redaction.log; then
-    cat /tmp/telegram-redaction.log >&2
-    exit 1
-fi
+for file in /tmp/telegram-redaction.log /data/restic-logs/*.log; do
+    if grep -Fq -e '123456:selftest' -e '@selftest_channel' "$file"; then exit 1; fi
+    grep -Fq '<redacted>' "$file"
+done
 """
     expect_shell(
         image,
@@ -762,53 +771,48 @@ grep -Fq 'state=failed' /data/backup-status.txt
 def check_restic_output_and_limit_failures(image: str) -> None:
     """A failed tail must not pass, and unsafe limits must fail before work."""
     script = r"""
-set -eu
-rm -rf /data/restic-logs /tmp/stub /tmp/tail-count /tmp/backend-called \
-    /tmp/unsafe-log-dir
-mkdir -p /data/restic-logs /tmp/stub
-chown -R vaultwarden:vaultwarden /data
-printf 'state=unknown\nupdated_at=0\nlast_success=0\nmessage=seed\n' \
-    >/data/backup-status.txt
-chown vaultwarden:vaultwarden /data/backup-status.txt
-
-cat >/tmp/stub/tail <<'EOF'
-#!/bin/sh
-count_file=/tmp/tail-count
-count="$(cat "$count_file" 2>/dev/null || echo 0)"
-count=$((count + 1))
-printf '%s\n' "$count" >"$count_file"
-[ "$count" -ne 1 ] || exit 1
-exec /bin/busybox tail "$@"
-EOF
-printf '%s\n' \
-    '#!/bin/sh' \
-    'printf called >>/tmp/backend-called' \
-    'exit 0' >/tmp/stub/restic
+/entrypoint.sh true
+mkdir /tmp/stub
+export PATH="/tmp/stub:$PATH" RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo
+logs=/data/restic-logs
+printf '%s\n' '#!/bin/sh' 'touch /tmp/backend-called' >/tmp/stub/restic
+printf '%s\n' '#!/bin/sh' \
+    'if [ "$FAIL_TAIL" = "$#" ] && mkdir /tmp/failed-"$#"; then exit 1; fi' \
+    'exec /bin/busybox tail "$@"' >/tmp/stub/tail
 chmod +x /tmp/stub/tail /tmp/stub/restic
+# Fail once on a stream (two arguments) or on rereading the previous log (three).
+for args in 2 3; do
+    rc=0
+    FAIL_TAIL=$args /restic.sh snapshots >/tmp/result 2>&1 || rc=$?
+    [ "$rc" -eq 2 ]
+    [ -d "/tmp/failed-$args" ]
+    if grep -Fxq OK /tmp/result; then exit 1; fi
+    if [ "$args" = 3 ]; then
+        grep -Fq 'cannot write bounded output' /tmp/result
+        [ "$(cat "$logs"/*.log)" = 'Snapshot list' ]
+    fi
+    [ -z "$(find "$logs" -name '*.tmp.*' -print -quit)" ]
+    rm "$logs"/*.log
+done
+rm /tmp/stub/tail /tmp/backend-called
+printf '%s\n' '#!/bin/sh' 'touch /tmp/notified' >/tmp/stub/curl
+chmod +x /tmp/stub/curl
+su-exec vaultwarden mkdir /tmp/custom
+head -c 101 /dev/zero >/tmp/custom/backup.lock
 rc=0
-PATH="/tmp/stub:$PATH" RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo \
-    /restic.sh snapshots >/tmp/restic-tail-failure.log 2>&1 || rc=$?
+RESTIC_LOG_DIR=/tmp/custom RESTIC_LOG_MAX_BYTES=100 RESTIC_LOG_DIR_MAX_BYTES=100 \
+    TELEGRAM_BOT_TOKEN='123456:selftest' TELEGRAM_CHAT_ID='@selftest_channel' /restic.sh snapshots >/tmp/result 2>&1 || rc=$?
 [ "$rc" -eq 2 ]
-[ "$(grep -c -F '✓' /tmp/restic-tail-failure.log)" = 0 ]
-
-rm -rf /data/restic-logs
-mkdir -p /data/restic-logs
-chown vaultwarden:vaultwarden /data/restic-logs
-printf '%s\n' \
-    '#!/bin/sh' \
-    'head -c 2097152 /dev/zero | tr "\\000" x' \
-    'exit 0' >/tmp/stub/restic
-chmod +x /tmp/stub/restic
-rc=0
-PATH="/tmp/stub:$PATH" RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo \
-    RESTIC_LOG_MAX_BYTES=4096 RESTIC_LOG_DIR_MAX_BYTES=4096 \
-    /restic.sh snapshots >/tmp/restic-huge-output.log 2>&1 || rc=$?
-[ "$rc" -eq 0 ]
-log_file="$(find /data/restic-logs -maxdepth 1 -type f -name '*.log' | head -n 1)"
-[ -n "$log_file" ]
-[ "$(wc -c < "$log_file")" -le 4096 ]
-[ -z "$(find /data/restic-logs -maxdepth 1 -type f -name '*.tmp.*' -print -quit)" ]
-rm -f /tmp/restic-huge-output.log
+[ "$(wc -c </tmp/custom/backup.lock)" -eq 101 ]
+[ -f /tmp/notified ] && [ "$(ls -A /tmp/custom)" = backup.lock ] || exit 1
+[ ! -e /tmp/backend-called ]
+printf '%s\n' '#!/bin/sh' 'touch /tmp/backend-called' 'head -c 2097152 /dev/zero | tr "\\000" x' >/tmp/stub/restic
+RESTIC_LOG_MAX_BYTES=4096 RESTIC_LOG_DIR_MAX_BYTES=4096 /restic.sh snapshots >/tmp/result 2>&1
+[ -f /tmp/backend-called ]
+set -- "$logs"/*.log
+[ "$#" -eq 1 ]
+[ "$(wc -c < "$1")" -eq 4096 ]
+[ -z "$(find "$logs" -name '*.tmp.*' -print -quit)" ]
 
 # Every bound is checked before the log directory is created, the status marker
 # changes, or a backend command starts.
@@ -821,25 +825,22 @@ for spec in \
     'BACKUP_MAX_AGE=9223372036854775807' \
     'RESTIC_LOG_MAX_BYTES=0' \
     'RESTIC_LOG_MAX_BYTES=0100'; do
-    rm -f /tmp/backend-called /tmp/tail-count
+    rm -f /tmp/backend-called
     rc=0
-    env "$spec" PATH="/tmp/stub:$PATH" RESTIC_PASSWORD=selftest \
-        RESTIC_REPOSITORY=/tmp/repo RESTIC_LOG_DIR=/tmp/unsafe-log-dir \
-        /restic.sh snapshots >/tmp/restic-limit.log 2>&1 || rc=$?
+    env "$spec" RESTIC_LOG_DIR=/tmp/unsafe-log-dir /restic.sh snapshots >/tmp/restic-limit.log 2>&1 || rc=$?
     [ "$rc" -eq 2 ]
     [ ! -e /tmp/backend-called ]
     [ ! -e /tmp/unsafe-log-dir ]
     [ "$(cksum /data/backup-status.txt)" = "$status_before" ]
 done
 
-rm -rf /tmp/unsafe-log-dir
 rc=0
-RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/repo \
-    RESTIC_LOG_MAX_BYTES=1048576 RESTIC_LOG_DIR_MAX_BYTES=524288 \
+RESTIC_LOG_MAX_BYTES=1048576 RESTIC_LOG_DIR_MAX_BYTES=524288 \
     RESTIC_LOG_DIR=/tmp/unsafe-log-dir /restic.sh snapshots \
     >/tmp/restic-limit.log 2>&1 || rc=$?
 [ "$rc" -eq 2 ]
 grep -Fq 'must not exceed RESTIC_LOG_DIR_MAX_BYTES' /tmp/restic-limit.log
+[ ! -e /tmp/backend-called ]
 [ ! -e /tmp/unsafe-log-dir ]
 [ "$(cksum /data/backup-status.txt)" = "$status_before" ]
 """
@@ -854,12 +855,9 @@ grep -Fq 'must not exceed RESTIC_LOG_DIR_MAX_BYTES' /tmp/restic-limit.log
 def check_log_rotation_failure(image: str) -> None:
     """An unmaintainable log directory must stop before backend work."""
     script = r"""
-set -eu
-rm -rf /data/restic-logs
-mkdir -p /data/restic-logs /tmp/stub
-chown vaultwarden:vaultwarden /data /data/restic-logs
-dd if=/dev/zero of=/data/restic-logs/unreadable.log bs=1024 count=64 2>/dev/null
-chown root:root /data/restic-logs/unreadable.log
+/entrypoint.sh true
+mkdir /tmp/stub
+head -c 65536 /dev/zero >/data/restic-logs/unreadable.log
 chmod 000 /data/restic-logs/unreadable.log
 printf '%s\n' '#!/bin/sh' 'touch /tmp/backend-called' 'exit 0' > /tmp/stub/restic
 printf '%s\n' \
@@ -895,11 +893,11 @@ def check_post_backup_trim_failure(image: str) -> None:
     """A log cap that becomes unmaintainable during backup must not pass."""
     script = r"""
 set -eu
-rm -rf /data/* /tmp/stub /tmp/post-trim.log /tmp/heartbeat-calls
-mkdir -p /data/restic-logs /tmp/stub; chown vaultwarden:vaultwarden /data /data/restic-logs
+/entrypoint.sh true
+mkdir /tmp/stub
 sqlite3 /data/db.sqlite3 'create table users(id); create table __diesel_schema_migrations(id);'
 su-exec vaultwarden openssl genrsa -out /data/rsa_key.pem 2048 2>/dev/null
-printf 'state=unknown\nupdated_at=0\nlast_success=0\nmessage=seed\n' >/data/backup-status.txt; chown vaultwarden:vaultwarden /data/backup-status.txt
+printf 'state=unknown\nupdated_at=0\nlast_success=0\nmessage=seed\n' >/data/backup-status.txt
 printf '%s\n' \
     '#!/bin/sh' \
     'case "$*" in' \
@@ -935,10 +933,8 @@ grep -Fq 'last_success=0' /data/backup-status.txt
 # reason such as a preflight failure.
 sed 's/^    if ! trim_logs; then$/    if false; then/' /restic.sh >/tmp/restic-mutated.sh
 chmod +x /tmp/restic-mutated.sh
-rm -rf /data/*; mkdir -p /data/restic-logs; chown vaultwarden:vaultwarden /data /data/restic-logs
-sqlite3 /data/db.sqlite3 'create table users(id); create table __diesel_schema_migrations(id);'
-su-exec vaultwarden openssl genrsa -out /data/rsa_key.pem 2048 2>/dev/null
-printf 'state=unknown\nupdated_at=0\nlast_success=0\nmessage=seed\n' >/data/backup-status.txt; chown vaultwarden:vaultwarden /data/backup-status.txt
+rm /data/restic-logs/unreadable.log
+printf 'state=unknown\nupdated_at=0\nlast_success=0\nmessage=seed\n' >/data/backup-status.txt
 rm -f /tmp/heartbeat-calls
 rc=0
 PATH="/tmp/stub:$PATH" RESTIC_PASSWORD=selftest RESTIC_LOG_MAX_BYTES=1024 RESTIC_LOG_DIR_MAX_BYTES=1048576 \
@@ -959,8 +955,8 @@ def check_status_write_failure(image: str) -> None:
     """A backup must fail closed when its monitoring marker cannot be updated."""
     script = r"""
 set -eu
-mkdir /tmp/logs /tmp/stub
-chown vaultwarden:vaultwarden /tmp/logs
+mkdir /tmp/logs /tmp/stub /data/restic-logs
+chown vaultwarden:vaultwarden /tmp/logs /data/restic-logs
 cat >/tmp/stub/sqlite3 <<'EOF'
 #!/bin/sh
 # The notifier may parse JSON in memory even when no vault data may be accessed.
@@ -992,15 +988,15 @@ expect_failure() {
     calls="$(sort /tmp/logs/calls)"
     [ "$calls" = "$(printf 'heartbeat\ntelegram')" ]
     [ ! -e /tmp/backend-called ]
-    entries="$(ls -A /data)"
-    [ "$entries" = backup-status.txt ]
+    [ "$(ls -A /data)" = "$(printf 'backup-status.txt\nrestic-logs')" ]
+    [ "$(ls -A /data/restic-logs)" = backup.lock ]
 }
 
 marker=/data/backup-status.txt
 printf 'state=unknown\nupdated_at=0\nlast_success=0\nmessage=seed\n' >/tmp/seed
 cp /tmp/seed "$marker"
 chown root:root /data "$marker"
-chmod 500 /data
+chmod 511 /data
 chmod 400 "$marker"
 expect_failure
 cmp /tmp/seed "$marker"
@@ -1686,8 +1682,11 @@ rm -f *.log .hidden.log
 old="$(printf 'keep\nold.log')"
 printf x >keep
 head -c 999 /dev/zero >"$old"
+touch -d "@$(( $(date +%s) - 60 ))" "$old"
+printf keep >a.log
 RESTIC_LOG_MAX_BYTES=1000 RESTIC_LOG_DIR_MAX_BYTES=1000 BACKUP_MAX_USAGE_PERCENT=100 timeout 10 /restic.sh check-disk
-[ ! -f "$old" ] && [ "$(cat keep)" = x ] || exit 1
+[ ! -f "$old" ] && [ "$(cat keep)" = x ] && [ "$(cat a.log)" = keep ] || exit 1
+rm a.log
 set -- [0-9]*.log
 [ "$#" = 1 ]
 [ "$(wc -c <"$1")" -le 1000 ]
