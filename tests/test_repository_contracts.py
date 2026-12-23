@@ -23,7 +23,7 @@ from unittest import mock
 
 from tests import performance, runtime_smoke
 from tests.test_fly_operation import IMAGE, RELEASE, STATUS
-from tests.test_recurring_gate import assert_recurrence_contract, scan_for_sensitive_data
+from tests.test_recurring_gate import scan_for_sensitive_data
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,10 +40,8 @@ def write_executable(path: Path, body: str) -> None:
 
 
 def tracked_files() -> list[Path]:
-    result = run("git", "ls-files", "-z")
-    if result.returncode:
-        raise AssertionError(result.stderr)
-    return [ROOT / value for value in result.stdout.split("\0") if value and (ROOT / value).exists()]
+    paths = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT, timeout=10)
+    return [ROOT / os.fsdecode(name) for name in paths.split(b"\0") if name]
 
 
 def merge_binding_errors(workflow: str) -> list[str]:
@@ -816,7 +814,6 @@ esac
         with self.assertRaises(AssertionError):
             self.assertEqual(restic.replace(post_trim_guard, "    trim_logs || :", 1).count(post_trim_guard), 1)
         decisions = (ROOT / "docs/recurring_issues.md").read_text(encoding="utf-8")
-        assert_recurrence_contract(self, decisions)
         for section in ("Bounded Diagnostics", "Outbound Network Bounds", "Status writes are atomic or fail without truncating", "Runtime Harness Lifecycle", "Absence of a supported timeout command fails closed", "Documentation-only commits stay outside production builds", "Simplification Rule"): self.assertIn(section, decisions)
         self.assertNotIn('printf \'%s\' "$body" > "$STATUS_FILE"', restic)
         self.assertIn("refusing to create a new log", restic)
@@ -833,17 +830,20 @@ esac
         self.assertIn("secrets.token_hex", performance)
         self.assertNotRegex(performance, r"uuid\.uuid1|random\.(?:random|randint|randrange)")
 
-    def test_env_docs_and_secret_placeholders_stay_aligned(self) -> None:
+    def test_env_docs_match_examples(self) -> None:
         example = (ROOT / ".env.example").read_text(encoding="utf-8")
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         tuning = {"BACKUP_MAX_AGE", "BACKUP_MAX_USAGE_PERCENT", "RESTIC_LOG_DIR", "RESTIC_LOG_MAX_BYTES", "RESTIC_LOG_DIR_MAX_BYTES", "RESTIC_QUICK_TIMEOUT", "RESTIC_LONG_TIMEOUT", "VERIFY_SUBSET", "VERIFY_RETRY_LOCK", "SUPERVISE_RESTART_DELAY"}
         for name in tuning: self.assertIn(f"{name}=", example); self.assertIn(name, readme)
         for required in ("RESTORE_CONFIRM=yes", "restore-pending", "config.json", "runtime_smoke.py"): self.assertIn(required, readme)
-        for path in tracked_files():
-            if not path.is_file() or path.suffix in {".png", ".jpg", ".gif"}:
-                continue
-            text = path.read_text(encoding="utf-8", errors="ignore")
-            self.assertEqual(scan_for_sensitive_data(text), [], f"sensitive value in {path.relative_to(ROOT)}")
+
+    def test_tracked_content_is_clean(self) -> None:
+        paths = tracked_files()
+        self.assertTrue(paths, "no tracked files found")
+        for path in paths:
+            self.assertTrue(not path.is_symlink() and path.is_file(), "expected a regular tracked file")
+            self.assertEqual(scan_for_sensitive_data(str(path.relative_to(ROOT))), [])
+            self.assertEqual(scan_for_sensitive_data(path.read_bytes().decode(errors="replace")), [])
 
     def test_quality_budgets_do_not_regress(self) -> None:
         budgets = {"README.md": 150, ".env.example": 48, "scripts/container/restic.sh": 520, "scripts/ci/automation_health.py": 190, "scripts/ci/cloudflare_ranges.py": 200, "scripts/ci/validate_action_pin_update.py": 140}

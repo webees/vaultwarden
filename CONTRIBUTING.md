@@ -12,8 +12,10 @@ Keep executables out of the top level of `scripts/`.
 
 ## Required Checks
 
-Run the relevant checks from the repository root before opening a pull request. The
-[Validate workflow](.github/workflows/validate.yml) also checks workflow syntax and SMTP configuration.
+Run the checks from the repository root. In a shallow clone, run `git fetch --unshallow`
+first so the history test can inspect all commits. If the Git log and patches exceed 32 MiB,
+review the size increase before changing the input limit.
+The [Validate workflow](.github/workflows/validate.yml) also checks workflow syntax and SMTP configuration.
 
 ```bash
 shellcheck scripts/container/*.sh scripts/container/entrypoint/*.sh
