@@ -21,15 +21,16 @@ class HealthError(ValueError):
 
 
 def gh_api(path: str) -> Any:
-    try:
-        result = subprocess.run(["gh", "api", path], capture_output=True, timeout=20)
-        if result.returncode:
-            raise HealthError("GitHub API request failed")
-        return json.loads(result.stdout)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise HealthError("GitHub API request could not complete") from error
-    except (json.JSONDecodeError, UnicodeError) as error:
-        raise HealthError("GitHub API returned invalid JSON") from error
+    for timeout in (20, 5):
+        try:
+            return json.loads(subprocess.check_output(["gh", "api", path], timeout=timeout, stderr=subprocess.DEVNULL))
+        except subprocess.TimeoutExpired:
+            continue
+        except (OSError, subprocess.CalledProcessError):
+            raise HealthError("GitHub API request failed") from None
+        except (json.JSONDecodeError, UnicodeError):
+            raise HealthError("GitHub API returned invalid JSON") from None
+    raise HealthError("GitHub API request could not complete")
 
 
 def records(payload: object, key: str) -> list[dict]:
@@ -140,8 +141,7 @@ def check_workflow(
     actions = f"repos/{repository}/actions"
     target = f"{actions}/workflows/{workflow}"
     metadata = api(target)
-    state = metadata.get("state") if isinstance(metadata, dict) else None
-    if require_text(state, "workflow state") != "active":
+    if require_text(metadata.get("state") if isinstance(metadata, dict) else None, "workflow state") != "active":
         return UNHEALTHY, f"{workflow} is not active"
 
     current, history = matching_runs(api, target, "schedule", now, title=display_title)
