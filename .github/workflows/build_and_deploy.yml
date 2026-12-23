@@ -183,14 +183,26 @@ jobs:
 
       - name: Assert no pending package upgrades
         env:
-          DIGEST: ${{ steps.digest.outputs.digest }}
+          INDEX_DIGEST: ${{ steps.digest.outputs.index }}
         run: |
           set -euo pipefail
-          count="$(scripts/ci/dependencies.sh apk "${REGISTRY}/${IMAGE_NAME}@${DIGEST}" --count)"
-          if [[ "$count" != 0 ]]; then
-            echo "::error::expected zero pending package upgrades before promotion" >&2
-            exit 1
-          fi
+          image="${REGISTRY}/${IMAGE_NAME}@${INDEX_DIGEST}"
+          for platform in linux/amd64 linux/arm64; do
+            export DOCKER_DEFAULT_PLATFORM="$platform"
+            echo "$platform packages for $image"
+            count="$(scripts/ci/dependencies.sh apk "$image" --count)"
+            if [[ "$count" != 0 ]]; then
+              echo "::error::expected zero pending package upgrades for $platform" >&2
+              exit 1
+            fi
+            timeout 60 docker run --rm --network none --entrypoint apk "$image" \
+              --no-network --repositories-file /dev/null info -v |
+              awk '
+                NF != 1 || !/^[[:alnum:]].*-[0-9].*-r[0-9]+$/ || seen[$0]++ { exit 1 }
+                { print }
+                END { if (!NR) exit 1 }
+              '
+          done
 
       - name: Runtime smoke test the published image
         env:
