@@ -4,8 +4,8 @@ Fly mounts a persistent volume at `/data`. Caddy proxies requests to Vaultwarden
 runs [scheduled jobs](config/crontab), including encrypted Restic backups.
 
 At startup, the entrypoint validates addresses, prepares the volume, applies any pending snapshot
-restore and configures mail. Caddy and Supercronic restart independently. Five consecutive exits
-under 60 seconds for either service, or any Vaultwarden exit, stop the container. See [SECURITY.md](SECURITY.md).
+restore and configures mail. Caddy and Supercronic restart independently. The container stops if
+either runs for less than a minute five times in a row or Vaultwarden exits. See [SECURITY.md](SECURITY.md).
 
 ## Setup
 
@@ -77,7 +77,7 @@ fly releases --image --app "$FLY_APP" &&
 
 Each hour, `backup` runs at minute 17, `check-disk` at 35 and `check-freshness` at 45.
 On day one of each month, `verify` runs at 03:30 and `restore-test` at 04:30 (`Asia/Shanghai`).
-These jobs and backups wait up to `RESTIC_QUICK_TIMEOUT` for the shared lock. Exit 3 means busy.
+`backup`, `verify` and `restore-test` wait up to `RESTIC_QUICK_TIMEOUT` for the lock. Exit 3 means busy.
 
 Before upload, `backup` checks `/data/db.sqlite3` and validates `/data/rsa_key.pem` with OpenSSL. It creates
 `/data/backup.bak` with SQLite `.backup` and checks the copy's integrity and Vaultwarden schema.
@@ -96,6 +96,7 @@ packages, Cloudflare ranges and backup freshness every two hours and after succe
 Its `operation` menu runs `check-freshness`, `notify-test`, `snapshots`, `verify`, `restore-test` or `backup`.
 The `verify-production` audit runs every two hours or on demand. It checks scheduled workflows and
 compares the deployment with GHCR `latest`, so a rollback to an older digest triggers a mismatch.
+Manual maintenance neither proves the schedule ran nor uses its one dependency check retry.
 
 ```bash
 fly ssh console --app "$FLY_APP" -C "/restic.sh check-disk"
@@ -109,14 +110,13 @@ drills ping `HEALTHCHECK_URL` when configured. Failure alerts ping its `/fail` p
 
 ### Restore drill
 
-Both commands resolve one full snapshot ID, check free space and validate the key and database
-in a new temporary directory. `restore-test` defaults to `latest` and starts a local-only server on
-the copy. It writes logs but leaves live data and the backup success marker alone.
+Both restore commands resolve one snapshot, check free space and validate the key and database.
+`restore-test` defaults to `latest` and starts a local-only server on a copy in `/tmp`.
+It writes logs but leaves live data and the backup success marker alone.
 
 ### In-place recovery
 
 Run both SSH steps on the Machine that owns the volume with the same explicit snapshot ID.
-After validation, `restore` overwrites files in `/data`. The database swap occurs on restart.
 
 ```bash
 fly status --app "$FLY_APP" &&

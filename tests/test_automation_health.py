@@ -35,15 +35,16 @@ def job(name="check", conclusion="success", status="completed"):
 
 class AutomationHealthTest(unittest.TestCase):
     def check(self, runs, *, jobs=None, workflow="workflow.yml", name="check", age=7200,
-              title=None, state="active", dispatches=None):
+              title=None, state="active", dispatches=None, manual_jobs=None):
         target = f"{TARGET}/{workflow}"
-        payloads = {
-            target: {"state": state},
-            f"{target}/runs?event=schedule&branch=main&per_page=100": {"workflow_runs": runs},
-            "repos/owner/repository/actions/runs/1/jobs?per_page=100": {"jobs": [job()] if jobs is None else jobs},
-        }
-        if dispatches is not None:
-            payloads[f"{target}/runs?event=workflow_dispatch&branch=main&per_page=100"] = {"workflow_runs": dispatches}
+        payloads = {target: {"state": state}}
+        for event, rows in (("schedule", runs), ("workflow_dispatch", dispatches)):
+            if rows is not None:
+                path = f"{target}/runs?event={event}&branch=main&per_page=100"
+                payloads[path] = {"workflow_runs": rows[:100], "total_count": len(rows)}
+        for run_id, items in {1: [job()] if jobs is None else jobs, **(manual_jobs or {})}.items():
+            path = f"repos/owner/repository/actions/runs/{run_id}/jobs?per_page=100"
+            payloads[path] = {"jobs": items, "total_count": len(items)}
         return health.check_workflow("owner/repository", workflow, name, age,
                                      display_title=title, now=NOW, api=payloads.pop)
 
@@ -78,6 +79,36 @@ class AutomationHealthTest(unittest.TestCase):
         self.assertEqual(self.check([run()], age=60, dispatches=ignored)[0], health.STALE)
         with self.assertRaises(health.HealthError):
             self.check([], dispatches=[manual | {"created_at": "bad"}])
+
+    def test_only_verified_maintenance_leaves_dependency_recovery_available(self):
+        manual = run(id=2, event="workflow_dispatch")
+        later = manual | {"id": 3, "created_at": "2026-10-29T11:45:00Z"}
+        skip = job("check", "skipped")
+        audit = [skip, job("production_audit"), job("fly_operation", "skipped")]
+        operation = [skip, job("fly_operation"), job("production_audit", "skipped")]
+        options = dict(workflow="dependency_updates.yml", age=60,
+                       jobs=[job(), job("fly_operation"), job("production_audit")])
+        for runs in ([], [run()]):
+            for first, expected in ((operation, health.STALE), ([job()], 1), ([job(conclusion="failure")], 1),
+                                    ([skip], 1), (operation[1:], 1), (operation + [skip], 1), ([], 1)):
+                with self.subTest(runs=runs, first=first):
+                    status, _ = self.check(runs, dispatches=[manual, later], manual_jobs={2: first, 3: audit}, **options)
+                    self.assertEqual(status, expected)
+        active = manual | {"status": "queued", "conclusion": None}
+        self.assertEqual(self.check([], dispatches=[active], **options)[0], health.UNHEALTHY)
+        failed = [skip, job("fly_operation", "failure"), job("production_audit", "skipped")]
+        for notice, expected in (("success", health.STALE), ("failure", health.UNHEALTHY)):
+            jobs = failed + [job("notify_failure", notice)]
+            status, _ = self.check([], dispatches=[manual | {"conclusion": "failure"}], manual_jobs={2: jobs}, **options)
+            self.assertEqual(status, expected)
+        for payload in ({"total_count": 4, "jobs": operation}, {"jobs": []}):
+            with self.assertRaises(health.HealthError):
+                health.records(payload, "jobs")
+        older = manual | {"created_at": "2026-10-29T10:00:00Z"}
+        page = [older | {"id": i} for i in range(2, 103)]
+        self.assertEqual(self.check([run()], dispatches=page, **options)[0], health.STALE)
+        with self.assertRaisesRegex(health.HealthError, "incomplete dispatch history"):
+            self.check([], dispatches=page, **options)
 
     def test_unproven_outcomes_neither_suppress_nor_recover(self):
         for age in (60, 7200):
