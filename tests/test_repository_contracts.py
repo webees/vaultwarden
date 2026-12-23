@@ -495,6 +495,7 @@ class RepositoryHygieneTest(unittest.TestCase):
         check(None, [current], count=2)
         check(None, [later])
         check(None, tasks=jobs[:1] + jobs[2:])
+        check(None, tasks=[dict(name="rebuild_check", status="completed", conclusion="success"), *jobs[1:]])
         for changes in (dict(name="deploy"), dict(run_id=13), dict(run_id=12.0), dict(status="queued"), dict(conclusion="")):
             check(None, tasks=[jobs[0], dict(jobs[1], **changes), jobs[2]])
 

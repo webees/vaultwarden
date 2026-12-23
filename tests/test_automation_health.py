@@ -40,6 +40,8 @@ class AutomationHealthTest(unittest.TestCase):
                 path = f"{target}/runs?event={event}&branch=main&per_page=100"
                 payloads[path] = {"workflow_runs": rows[:100], "total_count": len(rows)}
         for run_id, items in {1: [job()] if jobs is None else jobs, **(manual_jobs or {})}.items():
+            if isinstance(items, list):
+                items = [{"run_id": run_id} | row if isinstance(row, dict) else row for row in items]
             payloads[f"{ACTIONS}/runs/{run_id}/jobs?per_page=100"] = dict(jobs=items, total_count=len(items))
         def api(path):
             if clock and "event=schedule" in path:
@@ -97,13 +99,12 @@ class AutomationHealthTest(unittest.TestCase):
         operation = [skip, job("fly_operation"), job("production_audit", "skipped"), *idle]
         scheduled = [job(), job("fly_operation"), job("production_audit"), *idle]
         options = dict(workflow="dependency_updates.yml", age=60, jobs=scheduled)
-        for runs in ([], [run()]):
-            for first, expected in ((operation, health.STALE), ([job()], 1), ([job(conclusion="failure")], 1),
-                                    ([job(), *operation[1:]], 1), ([skip, *scheduled[1:]], 1), (scheduled, 1),
-                                    ([skip], 1), (operation[1:], 1), (operation + [skip], 1), ([], 1)):
-                with self.subTest(runs=runs, first=first):
-                    status, _ = self.check(runs, dispatches=[manual, later], manual_jobs={2: first, 3: audit}, **options)
-                    self.assertEqual(status, expected)
+        invalid = ([job()], [job(conclusion="failure")], [job(), *operation[1:]], [skip, *scheduled[1:]],
+                   scheduled, [dict(skip, run_id=1), *operation[1:]], [skip], operation[1:], operation + [skip], [])
+        cases = [(operation, health.STALE)] + [(rows, health.UNHEALTHY) for rows in invalid]
+        for runs, (first, expected) in product(([], [run()]), cases):
+            status, _ = self.check(runs, dispatches=[manual, later], manual_jobs={2: first, 3: audit}, **options)
+            self.assertEqual(status, expected, (runs, first))
         active = dict(manual, status="queued", conclusion=None)
         self.assertEqual(self.check([], dispatches=[active], **options)[0], health.UNHEALTHY)
         failed = [skip, job("fly_operation", "failure"), job("production_audit", "skipped")]
@@ -119,16 +120,14 @@ class AutomationHealthTest(unittest.TestCase):
             self.check([], dispatches=page, manual_jobs={i: audit for i in range(2, 103)}, **options)
 
     def test_unproven_outcomes_neither_suppress_nor_recover(self):
-        for age in (60, 7200):
-            for conclusion, opposite in (("failure", "success"), ("success", "failure")):
-                for jobs in ([], [job("other")], [job(), job()], [job(status="queued")],
-                             [job(conclusion="skipped")], [job(conclusion="cancelled")],
-                             [job(conclusion="unknown")], [job(conclusion=opposite)]):
-                    with self.subTest(age=age, conclusion=conclusion, jobs=jobs):
-                        status, _ = self.check([run(conclusion=conclusion)], age=age, jobs=jobs)
-                        self.assertEqual(status, health.UNHEALTHY)
-            for conclusion in ("cancelled", "skipped", "timed_out"):
-                self.assertEqual(self.check([run(conclusion=conclusion)], age=age)[0], health.UNHEALTHY)
+        outcomes = ("success", "failure", "cancelled", "skipped", "timed_out")
+        for age, outcome in product((60, 7200), outcomes):
+            invalid = [[], [job("other")], [job(), job()], [job(status="queued")]]
+            invalid.extend([job(conclusion=s)] for s in (*outcomes, "unknown") if s != outcome)
+            invalid.extend([dict(job(conclusion=outcome), run_id=i)] for i in (2, "1", True, 1.0, None))
+            for jobs in invalid:
+                status, _ = self.check([run(conclusion=outcome)], age=age, jobs=jobs, dispatches=[])
+                self.assertEqual(status, health.UNHEALTHY, (age, outcome, jobs))
 
     def assert_schedules(self, workflow, names, valid):
         options = dict(workflow=workflow, name=names[0])
@@ -147,8 +146,9 @@ class AutomationHealthTest(unittest.TestCase):
         self.assert_schedules("dependency_updates.yml", names, valid)
         for states, outcome in valid.items():
             jobs = [job(name, state) for name, state in zip(names, states)]
-            missing = [jobs[:i] + jobs[i + 1:] for i in range(len(jobs))]
-            for bad in (*missing, jobs + [jobs[-1]], jobs + [job("extra")]):
+            invalid = [jobs[:i] + jobs[i + 1:] for i in range(len(jobs))]
+            invalid.append([*jobs[:-1], dict(jobs[-1], run_id=2)])
+            for bad in (*invalid, jobs + [jobs[-1]], jobs + [job("extra")]):
                 self.assertEqual(self.check([run(conclusion=outcome)], jobs=bad, workflow="dependency_updates.yml")[0], 1)
 
     def test_build_and_cleanup_failures_have_separate_reporting(self):

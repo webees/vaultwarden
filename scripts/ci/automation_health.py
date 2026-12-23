@@ -56,12 +56,11 @@ def run_details(run: dict, now: datetime) -> tuple[datetime, str | None]:
         raise HealthError("invalid run creation time") from error
     if created > now:
         raise HealthError("workflow run is in the future")
-    status, outcome = run.get("status"), run.get("conclusion", "")
-    if status == "completed":
-        require_text(outcome, "run conclusion")
-    elif status not in ACTIVE_STATUSES or outcome is not None:
+    if run.get("status") == "completed":
+        return created, require_text(run.get("conclusion"), "run conclusion")
+    if run.get("status") not in ACTIVE_STATUSES or run.get("conclusion", "") is not None:
         raise HealthError("invalid run status or conclusion")
-    return created, outcome
+    return created, None
 
 
 def matching_runs(api: Callable, target: str, event: str, now: datetime | None, *, title=None, since=None):
@@ -90,9 +89,11 @@ def matching_runs(api: Callable, target: str, event: str, now: datetime | None, 
     return current, history if since is None else [row for row in history if row[0] >= since]
 
 
-def verified_jobs(payload, workflow: str, job: str, conclusion: str, *, maintenance=False) -> bool:
+def verified_jobs(payload, run_id: int, workflow: str, job: str, conclusion: str, *, maintenance=False) -> bool:
     results = {}
     for item in records(payload, "jobs"):
+        if type(item.get("run_id")) is not int or item["run_id"] != run_id:
+            return False
         name = item.get("name")
         if not isinstance(name, str) or name in results or item.get("status") != "completed":
             return False
@@ -153,19 +154,18 @@ def check_workflow(
         if oldest_active and (stale or (current - oldest_active).total_seconds() > max_age_seconds):
             return UNHEALTHY, f"{workflow} has a stalled schedule"
         jobs = api(f"{actions}/runs/{run_id}/jobs?per_page=100")
-        if not verified_jobs(jobs, workflow, job, outcome):
+        if not verified_jobs(jobs, run_id, workflow, job, outcome):
             return UNHEALTHY, f"{workflow} has no verified {job} outcome"
         if not stale:
             if outcome == "failure":
                 return TARGET_FAILED, f"{workflow} scheduled run failed"
             return HEALTHY, f"{workflow} has a fresh successful {job} run"
 
-    since = history[0][0] if history else None
-    _, dispatches = matching_runs(api, target, "workflow_dispatch", now, since=since)
+    _, dispatches = matching_runs(api, target, "workflow_dispatch", now, since=history[0][0] if history else None)
     for _, run_id, outcome in dispatches:
         if workflow == "dependency_updates.yml" and outcome in ("success", "failure"):
             jobs = api(f"{actions}/runs/{run_id}/jobs?per_page=100")
-            if verified_jobs(jobs, workflow, job, outcome, maintenance=True):
+            if verified_jobs(jobs, run_id, workflow, job, outcome, maintenance=True):
                 continue
         return UNHEALTHY, f"{workflow} recovery already dispatched or not verifiable on main"
     return STALE, f"{workflow} has no recent scheduled run"
