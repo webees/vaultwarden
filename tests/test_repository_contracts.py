@@ -59,15 +59,6 @@ def tracked_files() -> list[Path]:
     return [ROOT / os.fsdecode(name) for name in paths.split(b"\0") if name]
 
 
-def merge_binding_errors(workflow: str) -> list[str]:
-    errors = []
-    if workflow.count('--match-head-commit "$HEAD_SHA"') != 2:
-        errors.append("both auto-merge paths must bind the reviewed head SHA")
-    if workflow.count('[[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]') != 2:
-        errors.append("both auto-merge paths must validate a full lowercase SHA")
-    return errors
-
-
 def unbounded_gh_commands(workflow: str) -> list[str]:
     return [
         f"line {number}: {line.strip()}"
@@ -396,9 +387,10 @@ class RepositoryHygieneTest(unittest.TestCase):
             self.assertFalse(set(re.split(r"[._]", path.stem)) & rejected, relative)
 
     def test_dependency_auto_merge_is_bound_to_the_reviewed_head(self) -> None:
-        self.assertEqual(merge_binding_errors(UPDATES), [])
-        weakened = UPDATES.replace(' --match-head-commit "$HEAD_SHA"', "", 1)
-        self.assertIn("reviewed head SHA", "\n".join(merge_binding_errors(weakened)))
+        for step in ("Arm auto-merge on the dependency PR", "Arm auto-merge for the Dependabot PR"):
+            merge = workflow_step_script(UPDATES, step)
+            self.assertEqual(merge.count('[[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]'), 1)
+            self.assertEqual(merge.count('--match-head-commit "$HEAD_SHA"'), 1)
         self.assertIn("AUDIT_RESULT: ${{ needs.production_audit.result }}", UPDATES)
         self.assertIn("<code>production_audit</code>", UPDATES)
 
@@ -536,12 +528,12 @@ class RepositoryHygieneTest(unittest.TestCase):
     def test_merged_dependency_does_not_dispatch_a_duplicate_build(self) -> None:
         query, dispatch = 'actions/runs?head_sha=${merge_sha}&event=push&per_page=20', "timeout 60 gh workflow run build_and_deploy.yml"
         self.assertLess(UPDATES.index(query), UPDATES.index(dispatch))
-        self.assertIn(".github/workflows/validate.yml", UPDATES)
-        self.assertIn("reported a change but no tracked file changed", UPDATES)
-        for expected in ("refusing unexpected dependency path", "production_audit:", "verify-production"): self.assertIn(expected, UPDATES)
-        self.assertIn('INDEX_DIGEST: ${{ steps.publish.outputs.digest }}', BUILD)
-        self.assertIn('grep -Fxq "index=$INDEX_DIGEST" <<< "$record"', BUILD)
-        self.assertIn("DOCKER_BUILD_RECORD_UPLOAD: false", BUILD)
+        for expected in ("actions/workflows/validate.yml/runs?event=pull_request", "reported a change but no tracked file changed",
+                         "refusing unexpected dependency path", "production_audit:", "verify-production"):
+            self.assertIn(expected, UPDATES)
+        for expected in ('INDEX_DIGEST: ${{ steps.publish.outputs.digest }}', 'grep -Fxq "index=$INDEX_DIGEST" <<< "$record"',
+                         "DOCKER_BUILD_RECORD_UPLOAD: false"):
+            self.assertIn(expected, BUILD)
         self.assertIn("github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success'", UPDATES)
 
     def test_dependency_merge_waits_fail_fast_only_on_required_check(self) -> None:
@@ -560,7 +552,7 @@ class RepositoryHygieneTest(unittest.TestCase):
           case "$*" in
             *"gh pr view "*) echo "$PR" ;;
             *"/approve") echo "approved ${!#}" >&2 ;;
-            *"/actions/"*) if (( SECONDS < READY )); then echo '{"workflow_runs":[]}'; else echo "$RUNS"; fi ;;
+            *"/actions/"*) if (( SECONDS < READY )); then echo '{"total_count":0,"workflow_runs":[]}'; else echo "$RUNS"; fi ;;
             *"/git/ref/heads/main"*) echo "$TIP" ;;
             *"gh workflow run "*) echo dispatched >&2 ;;
             *) exit 99 ;;
@@ -568,9 +560,10 @@ class RepositoryHygieneTest(unittest.TestCase):
         }
         '''
         def probe(pr=merged, runs=(), tip=commit, script=merge, ready=0):
+            page = runs if isinstance(runs, (str, dict)) else dict(total_count=len(runs or ()), workflow_runs=runs)
             env = {"PATH": os.environ["PATH"], "GITHUB_REPOSITORY": "owner/repo", "NUMBER": "1", "SHA": head,
                    "HEAD_SHA": head, "TIP": tip, "PR": json.dumps(pr), "MERGED": json.dumps(merged),
-                   "RUNS": json.dumps({"workflow_runs": runs}), "READY": str(ready)}
+                   "RUNS": page if isinstance(page, str) else json.dumps(page), "READY": str(ready)}
             result = run("/bin/bash", "-c", stub + script, env=env)
             self.assertNotIn(result.returncode, (99, 127), result.stderr)
             return result.returncode, result.stderr
@@ -603,7 +596,14 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertEqual(probe(runs=other + [held], script=release), (0, "approved repos/owner/repo/actions/runs/7/approve\n"))
         started = {**held, "id": 10, "status": "in_progress", "conclusion": None}
         self.assertEqual(probe(runs=[held, started], script=release, ready=240), (0, "waited\n" * 24))
-        self.assertEqual(probe(runs=[{**held, "conclusion": "success"}], script=release), (0, ""))
+        self.assertEqual(probe(runs=[dict(held, conclusion="success")], script=release), (0, ""))
+        for script, row in ((merge, dict(push, path=".github/workflows/validate.yml")), (release, held)):
+            for page in ({"workflow_runs": [row]}, dict(total_count=2, workflow_runs=[row]),
+                         dict(total_count=2, workflow_runs=[row, row]), dict(total_count=1, workflow_runs=[dict(row, id=0)]),
+                         '{"total_count":0,"workflow_runs":[]} ' * 2):
+                code, log = probe(script=script, runs=page)
+                self.assertTrue(code and "waited" not in log and "approved" not in log and "dispatched" not in log, page)
+        self.assertNotEqual(probe(runs=[dict(held, status="in_progress")], script=release)[0], 0)
         self.assertEqual(probe(runs=other, script=release), (1, "waited\n" * 30 + f"validate did not appear for {head}\n"))
 
     def test_target_failure_warnings_do_not_fail_monitors(self) -> None:

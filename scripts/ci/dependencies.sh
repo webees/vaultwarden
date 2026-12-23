@@ -219,6 +219,31 @@ manifest() {
     printf '%s\n' "$record"
 }
 
+# Neither approving validation nor starting a fallback build is safe on a partial page.
+workflow_run() {
+    jq -ser --arg event "$1" --arg sha "$2" '
+        def valid_id: type == "number" and . > 0 and . < 9007199254740992 and floor == .;
+        if length != 1 then error("expected one run list") else .[0] end
+        | .workflow_runs as $runs
+        | if ($runs | type) != "array" or .total_count != ($runs | length)
+            or any($runs[]; .id | valid_id | not) or ($runs | unique_by(.id) | length) != .total_count
+          then error("invalid or incomplete run list") else $runs end
+        | if $event == "push" then
+            if any(.[]; .event != "push" or .head_sha != $sha or .head_branch != "main"
+                or (.path | type) != "string" or (.path | test("\\S") | not))
+            then error("invalid push runs")
+            else map(select(.path == ".github/workflows/build_and_deploy.yml")) | max_by(.id).id // "missing" end
+          elif $event == "pull_request" then
+            map(select(.event == $event and .head_sha == $sha and .path == ".github/workflows/validate.yml"))
+            | max_by(.id)
+            | if . == null then "missing"
+              elif .status == "completed" and .conclusion == "action_required" then .id
+              elif (.status == "completed" and .conclusion == "success") or
+                (has("conclusion") and .conclusion == null and (.status | IN("requested", "queued", "pending", "waiting", "in_progress")))
+              then "started" else error("required validation failed") end
+          else error("unexpected workflow event") end'
+}
+
 rebuild_needed() {
     local base_count="${1:-}" published_count="${2:-}"
     [[ $# == 2 && "$base_count" =~ ^[0-9]+$ && "$published_count" =~ ^[0-9]+$ ]] \
@@ -234,6 +259,7 @@ case "${1:-}" in
     compare|apply)  pins "$@" ;;
     apk)            shift; apk "$@" ;;
     manifest)       shift; manifest "$@" ;;
+    workflow-run)   shift; workflow_run "$@" ;;
     rebuild-needed) shift; rebuild_needed "$@" ;;
-    *)              usage_error "usage: dependencies.sh <base|tools|compare|apply|apk|manifest|rebuild-needed> [args...]" ;;
+    *)              usage_error "usage: dependencies.sh <base|tools|compare|apply|apk|manifest|workflow-run|rebuild-needed> [args...]" ;;
 esac
