@@ -163,6 +163,10 @@ Regression gate: reject shallow clones. Check tracked paths and contents, commit
 reachable patches, including binary files and merges against their first parent. Report unavailable
 logs and caches separately. A clean result covers only the checked patterns and local references.
 
+The header test in `e7861c9` passed with no log records. `runtime_smoke.py:check_access_log` now
+requires a direct and a forwarded request from the same probe before checking addresses, headers
+and query values. `test_log_probes_need_distinct_complete_records` rejects missing, stale or duplicate evidence.
+
 ## Script Boundary
 
 History: before `ca36bbd`, image code and repository automation shared a directory.

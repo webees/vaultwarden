@@ -21,6 +21,7 @@ import time
 import tracemalloc
 import unittest
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 if __package__:
     from . import performance, runtime_smoke
@@ -822,10 +823,49 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertLessEqual(test_lines, 5140, f"tests grew to {test_lines} lines")
         for removed in ("selftest.sh", "image_selftest.sh", "lib.sh"): self.assertFalse((ROOT / "tests" / removed).exists())
 
-    def test_access_logs_remove_referrer_and_query_values(self) -> None:
+    def test_access_log_filters_and_probe_inputs(self) -> None:
         caddy = (ROOT / "config/Caddyfile").read_text(encoding="utf-8")
-        self.assertIn("request>headers>Referer delete", caddy)
+        with (mock.patch.object(runtime_smoke, "probe_code", return_value="200") as probe,
+              mock.patch.object(runtime_smoke, "access_log", return_value=""),
+              mock.patch.object(runtime_smoke.time, "sleep"), mock.patch.object(runtime_smoke, "suite")):
+            self.assertRaisesRegex(SystemExit, "missing", runtime_smoke.check_access_log, "container")
+        direct, forwarded = probe.call_args_list
+        self.assertIn(f"CF-Connecting-IP: {runtime_smoke.CF_CONNECTING_IP}", direct.args)
+        query = parse_qs(urlsplit(forwarded.args[1]).query)
+        self.assertEqual(set(query), {"token", "email"})
+        self.assertEqual(query["email"], [query["token"][0] + "@example.invalid"])
+        sent = {arg.partition(":")[0].lower() for arg in forwarded.args[2:]}
+        for header in ("Authorization", "Cookie", "Proxy-Authorization", "X-Api-Key", "X-Auth-Token",
+                       "Cf-Access-Jwt-Assertion", "X-Forwarded-For", "X-Real-Ip", "Fly-Client-Ip", "Referer"):
+            self.assertIn(f"request>headers>{header} delete", caddy)
+            self.assertIn(header.lower(), sent)
         self.assertIn('request>uri regexp "\\?.*$" "?redacted"', caddy)
+
+    def test_log_probes_need_distinct_complete_records(self) -> None:
+        def record(marker, **changes):
+            request = dict(headers={"X-Log-Probe": ["now-" + marker]}, uri="/api/config", remote_ip="local", client_ip="local")
+            return "access\t" + json.dumps(dict(request=request | changes, status=200)) + "\n"
+
+        direct = record("direct")
+        forwarded = record("forwarded", uri="/api/config?redacted", client_ip=runtime_smoke.FLY_CLIENT_IP)
+        valid = direct + forwarded
+        stale = valid.replace("now-", "prior-")
+        protected = {"cookie": "fixture-cookie", "query": "fixture-query"}
+        runtime_smoke.verify_log_probes(stale + valid, "now-", protected)
+        for log in ("", stale, direct, forwarded, valid + direct, direct + record("other"), valid + "fixture-cookie",
+                    record("direct", client_ip="other") + forwarded, valid.replace("local", runtime_smoke.CF_CONNECTING_IP),
+                    valid + "fixture-query", record("direct", client_ip="", remote_ip="") + forwarded,
+                    valid.replace("?redacted", ""), valid.replace("200", "502"), valid.replace("direct", "stale"),
+                    direct + record("forwarded", uri="/api/config?redacted"),
+                    record("direct", client_ip=runtime_smoke.CF_CONNECTING_IP) + forwarded,
+                    valid.replace('"X-Log-Probe":', '"Cookie": ["masked"], "X-Log-Probe":')):
+            with self.subTest(size=len(log)), self.assertRaises(ValueError):
+                runtime_smoke.verify_log_probes(log, "now-", protected)
+
+    def test_failed_log_read_cannot_supply_partial_evidence(self) -> None:
+        failed = subprocess.CompletedProcess([], 1, "partial output", "diagnostic")
+        with mock.patch.object(runtime_smoke, "docker", return_value=failed):
+            self.assertRaisesRegex(SystemExit, "^container logs unavailable$", runtime_smoke.access_log, "container")
 
     def test_files_are_executable_only_when_they_are_commands(self) -> None:
         for path in tracked_files():
