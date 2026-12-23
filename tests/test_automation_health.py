@@ -18,15 +18,12 @@ with mock.patch.object(sys, "path", [str(ROOT / "scripts/ci"), *sys.path]):
 
 NOW = datetime(2026, 10, 29, 12, 0, tzinfo=timezone.utc)
 TITLE = "Dependency watchdog"
-TARGET = "repos/owner/repository/actions/workflows"
+ACTIONS = "repos/owner/repository/actions"
 
 
 def run(**fields):
-    return {
-        "id": 1, "status": "completed", "conclusion": "success", "event": "schedule",
-        "created_at": "2026-10-29T11:00:00Z", "display_title": TITLE, "head_branch": "main",
-        **fields,
-    }
+    return dict(id=1, status="completed", conclusion="success", event="schedule",
+                created_at="2026-10-29T11:00:00Z", display_title=TITLE, head_branch="main") | fields
 
 
 def job(name="check", conclusion="success", status="completed"):
@@ -35,36 +32,43 @@ def job(name="check", conclusion="success", status="completed"):
 
 class AutomationHealthTest(unittest.TestCase):
     def check(self, runs, *, jobs=None, workflow="workflow.yml", name="check", age=7200,
-              title=None, state="active", dispatches=None, manual_jobs=None):
-        target = f"{TARGET}/{workflow}"
+              title=None, state="active", dispatches=None, manual_jobs=None, clock=None):
+        target = f"{ACTIONS}/workflows/{workflow}"
         payloads = {target: {"state": state}}
         for event, rows in (("schedule", runs), ("workflow_dispatch", dispatches)):
             if rows is not None:
                 path = f"{target}/runs?event={event}&branch=main&per_page=100"
                 payloads[path] = {"workflow_runs": rows[:100], "total_count": len(rows)}
         for run_id, items in {1: [job()] if jobs is None else jobs, **(manual_jobs or {})}.items():
-            path = f"repos/owner/repository/actions/runs/{run_id}/jobs?per_page=100"
-            payloads[path] = {"jobs": items, "total_count": len(items)}
-        return health.check_workflow("owner/repository", workflow, name, age,
-                                     display_title=title, now=NOW, api=payloads.pop)
+            payloads[f"{ACTIONS}/runs/{run_id}/jobs?per_page=100"] = dict(jobs=items, total_count=len(items))
+        def api(path):
+            if clock and "event=schedule" in path:
+                clock.now.return_value = NOW
+            return payloads.pop(path)
+        return health.check_workflow("owner/repository", workflow, name, age, display_title=title,
+                                     now=None if clock else NOW, api=api)
 
     def test_active_needs_a_recent_completed_success(self):
-        self.assertEqual(self.check([run()], age=3600)[0], health.HEALTHY)
+        with mock.patch.object(health, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW.replace(hour=10)
+            self.assertEqual(self.check([run()], age=3600, clock=clock)[0], health.HEALTHY)
         for status in ("queued", "in_progress", "pending", "requested", "waiting"):
             active = run(id=2, status=status, conclusion=None)
             with self.subTest(status=status):
-                self.assertEqual(self.check([active, run()])[0], health.HEALTHY)
-                self.assertEqual(self.check([active])[0], health.UNHEALTHY)
-                self.assertEqual(self.check([active], age=60)[0], health.UNHEALTHY)
-                self.assertEqual(self.check([run(), active], age=60, dispatches=[])[0], health.UNHEALTHY)
+                self.assertEqual(self.check([active, run()], age=3600)[0], health.HEALTHY)
+                stuck = dict(active, created_at="2026-10-29T09:59:59Z")
+                self.assertEqual(self.check([run(), stuck, dict(active, id=3)])[0], health.UNHEALTHY)
+                self.assertEqual(self.check([run(), stuck], title=TITLE, age=7201)[0], health.HEALTHY)
+                recent = dict(active, created_at="2026-10-29T12:00:00Z")
+                for rows, age in (([active], 7200), ([active], 60), ([run(), active], 60), ([run(), recent], 60)):
+                    self.assertEqual(self.check(rows, age=age, dispatches=[])[0], health.UNHEALTHY)
 
     def test_latest_exact_natural_schedule_wins(self):
         self.assertEqual(self.check([], state="disabled_inactivity")[0], health.UNHEALTHY)
         ignored = [run(event="workflow_dispatch"), run(display_title=TITLE + " ")]
         self.assertEqual(self.check(ignored, title=TITLE, dispatches=[])[0], health.STALE)
-        failed = run(conclusion="failure")
-        old = run(id=2, created_at="2026-10-29T09:00:00Z")
-        self.assertEqual(self.check([old, failed], jobs=[job(conclusion="failure")])[0], health.TARGET_FAILED)
+        rows = [run(id=2, created_at="2026-10-29T09:00:00Z"), run(conclusion="failure")]
+        self.assertEqual(self.check(rows, jobs=[job(conclusion="failure")])[0], health.TARGET_FAILED)
         page = [run(id=i, display_title="Nightly cleanup") for i in range(2, 102)]
         self.assertEqual(self.check(page, title=TITLE, dispatches=[])[0], health.STALE)
         self.assertEqual(self.check([run(), *page], title=TITLE)[0], health.HEALTHY)
@@ -82,8 +86,7 @@ class AutomationHealthTest(unittest.TestCase):
         ignored = [manual | {"head_branch": "dev"}, manual | {"event": "push"},
                    manual | {"created_at": "2026-10-29T10:59:59Z"}]
         self.assertEqual(self.check([run()], age=60, dispatches=ignored)[0], health.STALE)
-        with self.assertRaises(health.HealthError):
-            self.check([], dispatches=[manual | {"created_at": "bad"}])
+        self.assertRaises(health.HealthError, self.check, [], dispatches=[dict(manual, created_at="bad")])
 
     def test_only_verified_maintenance_leaves_dependency_recovery_available(self):
         manual = run(id=2, event="workflow_dispatch")
@@ -101,7 +104,7 @@ class AutomationHealthTest(unittest.TestCase):
                 with self.subTest(runs=runs, first=first):
                     status, _ = self.check(runs, dispatches=[manual, later], manual_jobs={2: first, 3: audit}, **options)
                     self.assertEqual(status, expected)
-        active = manual | {"status": "queued", "conclusion": None}
+        active = dict(manual, status="queued", conclusion=None)
         self.assertEqual(self.check([], dispatches=[active], **options)[0], health.UNHEALTHY)
         failed = [skip, job("fly_operation", "failure"), job("production_audit", "skipped")]
         for notice, expected in (("success", health.STALE), ("failure", health.UNHEALTHY)):
@@ -109,8 +112,7 @@ class AutomationHealthTest(unittest.TestCase):
             status, _ = self.check([], dispatches=[manual | {"conclusion": "failure"}], manual_jobs={2: jobs}, **options)
             self.assertEqual(status, expected)
         for payload in ({"total_count": 6, "jobs": operation}, {"jobs": []}):
-            with self.assertRaises(health.HealthError):
-                health.records(payload, "jobs")
+            self.assertRaises(health.HealthError, health.records, payload, "jobs")
         page = [dict(manual, id=i, created_at="2026-10-29T10:00:00Z") for i in range(2, 103)]
         self.assertEqual(self.check([run()], dispatches=page, **options)[0], health.STALE)
         with self.assertRaisesRegex(health.HealthError, "incomplete dispatch history"):
@@ -172,30 +174,28 @@ class AutomationHealthTest(unittest.TestCase):
         for invalid in ("bad", run(id=True), run(id=0), run(status="mystery"), run(status=[]),
                         run(conclusion=None), run(status="queued"), run(created_at="yesterday"),
                         run(created_at="2026-10-29T13:00:00Z"), run(event=None), run(display_title=1)):
-            with self.subTest(invalid=invalid), self.assertRaises(health.HealthError):
-                self.check([invalid])
+            for title in (None, "Nightly cleanup"):
+                with self.subTest(invalid=invalid, title=title), self.assertRaises(health.HealthError):
+                    self.check([invalid], title=title, dispatches=[])
         for options in ({"jobs": "bad"}, {"jobs": [None]}, {"state": {}}, {"title": 1}, {"title": ""}):
-            with self.assertRaises(health.HealthError):
-                self.check([run()], **options)
+            self.assertRaises(health.HealthError, self.check, [run()], **options)
         other = run(display_title="Nightly cleanup")
         for runs in ([run(), run()], [run(), other], [other, run()], [other, other], [dict(other, id=None)],
                      "bad", [run(head_branch="dev")], [run(head_branch=None)]):
-            with self.subTest(runs=runs), self.assertRaises(health.HealthError):
-                self.check(runs, title=TITLE, dispatches=[])
+            self.assertRaises(health.HealthError, self.check, runs, title=TITLE, dispatches=[])
 
     def test_api_errors_do_not_leak_command_output(self):
         failed = subprocess.CompletedProcess([], 1, stdout="", stderr="sensitive diagnostic")
         for response, reason in ((failed, "request failed$"), (subprocess.TimeoutExpired([], 20), "could not complete")):
             with mock.patch.object(health.subprocess, "run", side_effect=[response]):
-                self.assertRaisesRegex(health.HealthError, reason, health.gh_api, TARGET)
+                self.assertRaisesRegex(health.HealthError, reason, health.gh_api, ACTIONS)
 
     def test_invalid_invocation_is_rejected(self):
+        valid = dict(repository="owner/repository", workflow="test.yml", job="check", max_age_seconds=1)
         for invalid in ({"repository": "owner"}, {"workflow": "../workflow.yml"}, {"job": ""},
                         {"max_age_seconds": 0}, {"max_age_seconds": -1}, {"max_age_seconds": True},
                         {"now": NOW.replace(tzinfo=None)}):
-            valid = dict(repository="owner/repository", workflow="test.yml", job="check", max_age_seconds=1)
-            with self.subTest(invalid=invalid), self.assertRaises(health.HealthError):
-                health.check_workflow(**(valid | invalid), api=self.fail)
+            self.assertRaises(health.HealthError, health.check_workflow, **(valid | invalid), api=self.fail)
 
     def test_cli_preserves_failure_status(self):
         args = ["--workflow", "workflow.yml", "--job", "check", "--max-age", "1",

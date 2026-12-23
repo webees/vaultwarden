@@ -48,15 +48,25 @@ def require_text(value: object, field: str, pattern: str | None = None) -> str:
     return value
 
 
-def timestamp(value: object) -> datetime:
-    stamp = require_text(value, "run creation time", r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+def run_details(run: dict, now: datetime) -> tuple[datetime, str | None]:
+    stamp = require_text(run.get("created_at"), "run creation time", r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
     try:
-        return datetime.fromisoformat(stamp[:-1]).replace(tzinfo=timezone.utc)
+        created = datetime.fromisoformat(stamp[:-1]).replace(tzinfo=timezone.utc)
     except ValueError as error:
         raise HealthError("invalid run creation time") from error
+    if created > now:
+        raise HealthError("workflow run is in the future")
+    status, outcome = run.get("status"), run.get("conclusion", "")
+    if status == "completed":
+        require_text(outcome, "run conclusion")
+    elif status not in ACTIVE_STATUSES or outcome is not None:
+        raise HealthError("invalid run status or conclusion")
+    return created, outcome
 
 
-def matching_runs(payload: object, display_title: str | None, event: str = "schedule", *, since=None):
+def matching_runs(api: Callable, target: str, event: str, now: datetime | None, *, title=None, since=None):
+    payload = api(f"{target}/runs?event={event}&branch=main&per_page=100")
+    current = now or datetime.now(timezone.utc)
     seen, history = set(), []
     for run in records(payload, "workflow_runs"):
         if require_text(run.get("event"), "event") != event:
@@ -69,23 +79,15 @@ def matching_runs(payload: object, display_title: str | None, event: str = "sche
         if type(run_id) is not int or run_id <= 0 or run_id in seen:
             raise HealthError("invalid or duplicate workflow run id")
         seen.add(run_id)
-        if event == "schedule":
-            title = require_text(run.get("display_title"), "schedule title")
-            if display_title is not None and title != display_title:
-                continue
-        status, outcome = run.get("status"), run.get("conclusion", "")
-        if status == "completed":
-            require_text(outcome, "run conclusion")
-        elif status not in ACTIVE_STATUSES or outcome is not None:
-            raise HealthError("invalid run status or conclusion")
-        history.append((timestamp(run.get("created_at")), run_id, outcome))
+        created, outcome = run_details(run, current)
+        name = require_text(run.get("display_title"), "schedule title") if event == "schedule" else None
+        if title is None or name == title:
+            history.append((created, run_id, outcome))
     history.sort(reverse=True)
     if payload["total_count"] > 100:
-        if event == "schedule" and not history:
-            raise HealthError("incomplete schedule history")
-        if event == "workflow_dispatch" and (not history or since is None or history[-1][0] >= since):
-            raise HealthError("incomplete dispatch history")
-    return history if since is None else [row for row in history if row[0] >= since]
+        if not history or (event == "workflow_dispatch" and (since is None or history[-1][0] >= since)):
+            raise HealthError(f"incomplete {event.removeprefix('workflow_')} history")
+    return current, history if since is None else [row for row in history if row[0] >= since]
 
 
 def verified_jobs(payload, workflow: str, job: str, conclusion: str, *, maintenance=False) -> bool:
@@ -131,8 +133,7 @@ def check_workflow(
     require_text(job, "job")
     if display_title is not None:
         require_text(display_title, "display title")
-    current = datetime.now(timezone.utc) if now is None else now
-    if not isinstance(current, datetime) or current.utcoffset() is None:
+    if now is not None and (not isinstance(now, datetime) or now.utcoffset() is None):
         raise HealthError("current time must include a timezone")
 
     actions = f"repos/{repository}/actions"
@@ -142,28 +143,27 @@ def check_workflow(
     if require_text(state, "workflow state") != "active":
         return UNHEALTHY, f"{workflow} is not active"
 
-    schedules = matching_runs(api(f"{target}/runs?event=schedule&branch=main&per_page=100"), display_title)
-    if schedules:
-        if schedules[0][0] > current:
-            raise HealthError("scheduled run is in the future")
-        created, run_id, conclusion = next((row for row in schedules if row[2] is not None), (None, None, None))
-        if conclusion not in ("success", "failure"):
+    current, history = matching_runs(api, target, "schedule", now, title=display_title)
+    if history:
+        created, run_id, outcome = next((row for row in history if row[2] is not None), (None, None, None))
+        if outcome not in ("success", "failure"):
             return UNHEALTHY, f"{workflow} has no conclusive scheduled result"
         stale = (current - created).total_seconds() > max_age_seconds
-        if stale and any(row[2] is None for row in schedules):
-            return UNHEALTHY, f"{workflow} is active without a recent completion"
+        oldest_active = min((start for start, _, result in history if result is None), default=None)
+        if oldest_active and (stale or (current - oldest_active).total_seconds() > max_age_seconds):
+            return UNHEALTHY, f"{workflow} has a stalled schedule"
         jobs = api(f"{actions}/runs/{run_id}/jobs?per_page=100")
-        if not verified_jobs(jobs, workflow, job, conclusion):
+        if not verified_jobs(jobs, workflow, job, outcome):
             return UNHEALTHY, f"{workflow} has no verified {job} outcome"
         if not stale:
-            if conclusion == "failure":
+            if outcome == "failure":
                 return TARGET_FAILED, f"{workflow} scheduled run failed"
             return HEALTHY, f"{workflow} has a fresh successful {job} run"
 
-    dispatches = api(f"{target}/runs?event=workflow_dispatch&branch=main&per_page=100")
-    since = schedules[0][0] if schedules else None
-    for created, run_id, outcome in matching_runs(dispatches, None, "workflow_dispatch", since=since):
-        if workflow == "dependency_updates.yml" and created <= current and outcome in ("success", "failure"):
+    since = history[0][0] if history else None
+    _, dispatches = matching_runs(api, target, "workflow_dispatch", now, since=since)
+    for _, run_id, outcome in dispatches:
+        if workflow == "dependency_updates.yml" and outcome in ("success", "failure"):
             jobs = api(f"{actions}/runs/{run_id}/jobs?per_page=100")
             if verified_jobs(jobs, workflow, job, outcome, maintenance=True):
                 continue
