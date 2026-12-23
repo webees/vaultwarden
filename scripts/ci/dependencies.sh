@@ -169,23 +169,39 @@ apply() {
 }
 
 apk() {
-    [ "$#" -ge 1 ] || usage_error "usage: dependencies.sh apk <image>"
-    local image="$1" rows count
-    rows="$(docker_bounded run --rm "$image" sh -c \
-        'apk update >/dev/null 2>&1 || { echo "apk update failed" >&2; exit 1; }; apk version -v -l "<" || { echo "apk version failed" >&2; exit 1; }' \
-        | awk '
-            !NF { next }
-            NR == 1 && NF == 2 && $1 == "Installed:" && $2 == "Available:" { next }
-            NF == 3 && $3 ~ /^[0-9]/ && (($1 ~ /.-[0-9]/ && $2 == "<") || $2 ~ /^[0-9]/) {
-                print $1, $3
-                next
-            }
-            { print "malformed apk version output" > "/dev/stderr"; exit 1 }
-        ')"
+    [[ $# == 1 || ( $# == 2 && $2 == --count ) ]] || usage_error "usage: dependencies.sh apk <image> [--count]"
+    local rows count
+    # An empty or interrupted Docker stream cannot establish that the image is current.
+    rows="$(docker_bounded run --rm --entrypoint sh "$1" -ec '
+        apk update 2>/dev/null || { echo "apk update failed" >&2; exit 1; }
+        echo APK_TABLE
+        apk --no-network version -v -l "<"
+        echo APK_EOF
+    ' | awk '
+        !table {
+            if (/\/main\]$/) main=1
+            if (/\/community\]$/) community=1
+            if ($0 != "APK_TABLE") next
+            if (!main || !community) { print "missing apk index" > "/dev/stderr"; exit 1 }
+            table=NR
+            next
+        }
+        complete { exit 1 }
+        NR == table+1 && NF == 2 && $1 == "Installed:" && $2 == "Available:" { next }
+        NR > table+1 && $0 == "APK_EOF" { complete=1; next }
+        NF == 3 && $3 ~ /^[0-9]/ && (($1 ~ /.-[0-9]/ && $2 == "<") || $2 ~ /^[0-9]/) {
+            print $1, $3
+            next
+        }
+        { exit 1 }
+        END { if (!complete) exit 1 }
+    ')" || fail "apk probe failed or returned incomplete data"
     count="$(awk 'NF { n++ } END { print n+0 }' <<< "$rows")"
-    {
-        printf 'count=%s\nrows<<APK_EOF\n%s\nAPK_EOF\n' "$count" "$rows"
-    } >> "${GITHUB_OUTPUT:-/dev/stdout}"
+    if [[ $# == 2 ]]; then
+        printf '%s\n' "$count"
+        return
+    fi
+    printf 'count=%s\nrows<<APK_EOF\n%s\nAPK_EOF\n' "$count" "$rows" >> "${GITHUB_OUTPUT:-/dev/stdout}"
     printf 'upgradable packages: %s\n%s\n' "$count" "$rows"
 }
 
