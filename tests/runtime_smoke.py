@@ -182,43 +182,47 @@ def start_stack(image: str, name: str, extra_env: dict[str, str] | None = None) 
     return name
 
 
-def process_ids(container: str, name: str) -> list[int]:
-    result = exec_in(container, "pidof", name, check=False)
-    return [int(value) for value in result.stdout.split() if value.isdigit()]
-
-
-def wait_for_replacement(container: str, name: str, old_pid: int) -> int | None:
-    for _ in range(60):
-        current = process_ids(container, name)
-        replacement = next((pid for pid in current if pid != old_pid), None)
-        if replacement is not None:
-            return replacement
-        time.sleep(0.1)
-    return None
+def service_pid(container: str, command: str, previous: str | None = None) -> str:
+    """Require one unprivileged service with the expected argv, including after a restart."""
+    args = command.split()
+    name = Path(args[0]).name
+    uid = exec_in(container, "id", "-u", "vaultwarden").stdout.strip()
+    if not uid.isdecimal() or int(uid) == 0:
+        raise SystemExit("the service account must be unprivileged")
+    for _ in range(60 if previous else 1):
+        result = exec_in(container, "pidof", name, check=False)
+        pid = result.stdout.strip()
+        if previous and (result.returncode, pid) in ((1, ""), (0, previous)):
+            time.sleep(0.1)
+            continue
+        if result.returncode or not pid.isdecimal() or int(pid) <= 1:
+            raise SystemExit(f"expected one {name} process")
+        status = exec_in(container, "cat", f"/proc/{pid}/status").stdout
+        owner = next((line.split()[1:] for line in status.splitlines() if line.startswith("Uid:")), [])
+        if owner != [uid] * 4:
+            raise SystemExit(f"unexpected {name} user ID")
+        argv = exec_in(container, "cat", f"/proc/{pid}/cmdline").stdout
+        if argv != "\0".join(args) + "\0":
+            raise SystemExit(f"unexpected {name} arguments")
+        return pid
+    raise SystemExit(f"{name} did not start with a new process ID")
 
 
 def check_process_supervision(container: str) -> None:
-    """A crashed proxy or scheduler must come back without Overmind or tmux."""
-    for service in ("caddy", "supercronic"):
-        before = process_ids(container, service)
-        if len(before) != 1:
-            suite.bad(f"expected one {service} process before the restart probe, got {before}")
-            suite.report()
-        exec_in(container, "kill", "-9", str(before[0]))
-        after = wait_for_replacement(container, service, before[0])
-        if after is None:
-            suite.bad(f"{service} was not restarted after a forced exit")
-            print("\n".join(access_log(container).splitlines()[-30:]), file=sys.stderr)
-            suite.report()
-        suite.ok(f"{service} restarted with a new process id after a forced exit")
+    services = {"caddy": "caddy run --config /Caddyfile", "crontab": "supercronic /crontab"}
+    for command in services.values():
+        before = service_pid(container, command)
+        exec_in(container, "kill", "-9", before)
+        service_pid(container, command, before)
+        suite.ok(f"{command} restarted under the service account")
 
     if not wait_for_alive(container):
         suite.bad("the proxy did not recover after its forced restart")
         suite.report()
     log = access_log(container)
-    for process, label in (("caddy", "caddy"), ("supercronic", "crontab")):
+    for label in services:
         if f"[{label}] exited with status 137, restarting in 0.1s" not in log:
-            suite.bad(f"the process table did not log the {process} restart")
+            suite.bad(f"the process table did not log the {label} restart")
             print("\n".join(log.splitlines()[-30:]), file=sys.stderr)
             suite.report()
     suite.ok("the static process table records both restarts")
@@ -1026,11 +1030,7 @@ def check_app_exit_stops_stack(image: str) -> None:
     if not wait_for_alive(container):
         suite.bad("the app-exit probe never became ready")
         suite.report()
-    vaultwarden = process_ids(container, "vaultwarden")
-    if len(vaultwarden) != 1:
-        suite.bad(f"expected one Vaultwarden process, got {vaultwarden}")
-        suite.report()
-    exec_in(container, "kill", "-9", str(vaultwarden[0]))
+    exec_in(container, "kill", "-9", service_pid(container, "/vaultwarden"))
 
     state = ""
     for _ in range(60):
