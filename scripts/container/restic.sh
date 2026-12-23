@@ -100,13 +100,11 @@ write_status() {
 
 heartbeat() {
     [ -z "${HEALTHCHECK_URL:-}" ] && return 0
-    local suffix=""
-    [ "${1:-ok}" = fail ] && suffix=/fail
-    curl -fsS -m 10 --retry 3 "${HEALTHCHECK_URL}${suffix}" >/dev/null 2>&1 || log_safe "Heartbeat ping failed"
+    curl -fsS -m 10 --retry 3 "${HEALTHCHECK_URL}${1:-}" >/dev/null 2>&1 || log_safe "Heartbeat ping failed"
 }
 
 die() { log "$1"; exit 2; }
-alert_failure() { send_telegram "$1" || :; heartbeat fail; exit 2; }
+alert_failure() { send_telegram "$1" || :; heartbeat /fail; exit 2; }
 
 guard_failure() {
     # Do not replace a marker read while another job held the lock.
@@ -160,23 +158,12 @@ repository_access() {
     run "Repository access" "$QUICK_TIMEOUT" restic cat config
 }
 
-send_mail() {
-    [ -z "${SMTP_TO:-}" ] && return 0
-    local out rc
-    out="$(timeout 45 mail -a "Content-Type: text/plain; charset=UTF-8" -s "[$APP_NAME] $1" "$SMTP_TO" < "$LOG" 2>&1 | tail -c "$MAX_LOG_BYTES")"
-    rc=$?
-    if [ "$rc" -eq 0 ]; then log_safe "Alert email sent"; return 0; fi
-    log_safe "Alert email failed (exit ${rc})"; [ -z "$out" ] || log_safe "$out"
-    return 1
-}
-
 send_telegram() {
     [ -z "$TELEGRAM_BOT_TOKEN" ] && return 0
-    local out rc status body
+    local out rc=0 status body
     out="$(curl -sS -m 10 --retry 2 -w '\nHTTP_STATUS=%{http_code}' --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
         --data-urlencode "text=[$APP_NAME] $1" --data-urlencode disable_web_page_preview=true \
-        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" 2>&1 | tail -c "$MAX_LOG_BYTES")"
-    rc=$?
+        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" 2>&1 | tail -c "$MAX_LOG_BYTES")" || rc=$?
     status="${out##*$'\n'HTTP_STATUS=}"
     body="${out%$'\n'HTTP_STATUS=*}"
     if [ "$rc" -eq 0 ] && [ "$status" = 200 ] &&
@@ -191,16 +178,27 @@ send_telegram() {
     return 1
 }
 
-notify_rare() { local a=0 b=0; send_mail "$1" || a=$?; send_telegram "$1" || b=$?; [ "$a" -eq 0 ] && [ "$b" -eq 0 ]; }
-
-notify_test() {
-    local failed=""
-    [ -n "${SMTP_TO:-}" ] || failed="SMTP_TO is not configured"
-    [ -n "$TELEGRAM_BOT_TOKEN" ] || failed="${failed:+${failed}; }TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must both be configured"
-    [ -z "$failed" ] || { log "Notification test cannot run: ${failed}"; return 2; }
-    if notify_rare "Notification test"; then log "Notification test passed"; return 0; fi
-    log "Notification test failed"
-    return 1
+notify_rare() {
+    local error="" rc=0
+    if [[ -z ${SMTP_TO:-} ]]; then error="SMTP_TO is not configured"
+    elif [[ -z ${SMTP_HOST:-} ]]; then error="SMTP_HOST is not configured"
+    elif [[ $SMTP_TO$APP_NAME == *[[:cntrl:]]* ]]; then error="Invalid mail header"
+    fi
+    if [[ $COMMAND == notify-test ]]; then
+        [[ -n $TELEGRAM_BOT_TOKEN ]] || error="${error:+$error; }TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must both be configured"
+        [[ -z $error ]] || die "Notification test cannot run: $error"
+    elif [[ -n $error && -n ${SMTP_TO:-} ]]; then log_safe "$error"
+    fi
+    if [[ -z $error ]]; then
+        {
+            printf 'To: %s\nSubject: [%s] %s\nContent-Type: text/plain; charset=UTF-8\n\n%s\n' "$SMTP_TO" "$APP_NAME" "$1" "$1" &&
+                cat "$LOG"
+        } 2>/dev/null | timeout -k 5 45 msmtp -t >/dev/null 2>&1 || rc=$?
+        if (( rc )); then log_safe "Alert email failed (exit $rc)"
+        else log_safe "Alert email sent"; fi
+    fi
+    send_telegram "$1" || rc=1
+    return "$rc"
 }
 
 finish_maintenance() {
@@ -209,10 +207,10 @@ finish_maintenance() {
     trim_logs || rc=2
     if [ "$rc" != 0 ]; then
         notify_rare "$label failed"
-        heartbeat fail
+        heartbeat /fail
         exit "$rc"
     fi
-    heartbeat ok
+    heartbeat
 }
 
 # Only the caller supplies SQL. Backend data is imported as a single bounded record.
@@ -334,7 +332,7 @@ finish_backup() {
         reason="${CURRENT_STEP:-backup} (exit ${FAIL_EXIT:-$rc})"
         write_status failed "Task failed: $reason"
         send_telegram "Task Failed: $reason"
-        heartbeat fail
+        heartbeat /fail
         trim_logs
     fi
 }
@@ -361,7 +359,7 @@ backup() {
     fi
     CURRENT_STEP="Cannot record backup completion state"
     LAST_SUCCESS="$(date -u +%s)" write_status ok "Backup complete" || die "$CURRENT_STEP"
-    heartbeat ok
+    heartbeat
 }
 
 RESTORE_TMP_DIR=""
@@ -496,7 +494,7 @@ case "$COMMAND" in
         if [ -z "${RESTIC_PASSWORD:-}" ]; then
             echo "Error: RESTIC_PASSWORD not set" >&2
             [ "$COMMAND" != backup ] || guard_failure "RESTIC_PASSWORD not set"
-            heartbeat fail
+            heartbeat /fail
             exit 1
         fi ;;
 esac
@@ -505,7 +503,9 @@ case "$COMMAND" in
     backup) backup ;;
     check-freshness) check_freshness ;;
     check-disk) check_disk ;;
-    notify-test) notify_test ;;
+    notify-test)
+        notify_rare "Notification test" || { log "Notification test failed"; exit 1; }
+        log "Notification test passed" ;;
     restore|restore-test) restore "${2:-}" ;;
     snapshots|verify)
         [ "$COMMAND" != verify ] || trap 'finish_maintenance "Repository verification"' EXIT

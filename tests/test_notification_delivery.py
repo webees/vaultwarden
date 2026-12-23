@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from email.parser import HeaderParser
 import io
 import os
 from pathlib import Path
@@ -33,10 +34,9 @@ def write_executable(path: Path, body: str) -> None:
 
 
 def notification_environment(root: Path) -> dict[str, str]:
-    write_executable(root / "timeout", 'test "$1" = 45\nshift\nexec "$@"\n')
-    write_executable(root / "mail", r"""
-cat > /dev/null
-printf '%s\n' "$@" > "$MAIL_ARGS_FILE"
+    write_executable(root / "timeout", 'test "$*" = "-k 5 45 msmtp -t" || exit 98\nshift 3\nexec "$@"\n')
+    write_executable(root / "msmtp", r"""
+cat > "$MESSAGE_FILE"
 printf '%s' "$MAIL_STDERR" >&2
 exit "$MAIL_EXIT"
 """)
@@ -57,7 +57,7 @@ exit "$CURL_EXIT"
         "SMTP_TO": SMTP_TO,
         "TELEGRAM_BOT_TOKEN": TELEGRAM_TOKEN,
         "TELEGRAM_CHAT_ID": TELEGRAM_CHAT_ID,
-        "MAIL_ARGS_FILE": str(root / "mail-args"),
+        "MESSAGE_FILE": str(root / "message"),
         "MAIL_EXIT": "0",
         "MAIL_STDERR": "",
         "CURL_ARGS_FILE": str(root / "curl-args"),
@@ -71,8 +71,7 @@ class NotificationDeliveryTest(unittest.TestCase):
     def run_notify_test(self, expected: int, **settings: str | None) -> str:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve()
-            settings = notification_environment(root) | settings
-            environment = {key: value for key, value in settings.items() if value is not None}
+            environment = {k: v for k, v in (notification_environment(root) | settings).items() if v is not None}
             result = subprocess.run(
                 ["bash", "scripts/container/restic.sh", "notify-test"],
                 cwd=REPO_ROOT, env=environment, capture_output=True, text=True, timeout=15,
@@ -84,14 +83,16 @@ class NotificationDeliveryTest(unittest.TestCase):
                     self.assertFalse(value in output or value in logs, f"{key} leaked")
             self.assertEqual(result.returncode, expected)
             self.assertFalse(any((root / "tmp").iterdir()), "notification left scratch files")
-            mail, curl = root / "mail-args", root / "curl-args"
+            mail, curl = root / "message", root / "curl-args"
             if expected == 2:
                 self.assertFalse(mail.exists() or curl.exists(), "delivery started before validation")
                 return output
 
             subject = "[notification-test-app] Notification test"
-            mail_args = mail.read_text(encoding="utf-8").splitlines()
-            self.assertTrue(mail_args[-3:] == ["-s", subject, SMTP_TO], "wrong mail subject or address")
+            msg = HeaderParser().parsestr(mail.read_text(encoding="utf-8"))
+            self.assertEqual(msg.get_all("Subject"), [subject])
+            self.assertEqual(msg.get_all("To"), [SMTP_TO])
+            self.assertEqual(msg.get_payload().strip(), "Notification test")
             curl_args = curl.read_text(encoding="utf-8").splitlines()
             self.assertTrue(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage" in curl_args)
             for field in (f"chat_id={TELEGRAM_CHAT_ID}", f"text={subject}", "disable_web_page_preview=true"):
@@ -106,12 +107,12 @@ class NotificationDeliveryTest(unittest.TestCase):
         self.assertIn("Telegram notification sent", output)
 
     def test_each_required_setting_is_checked_before_delivery(self) -> None:
-        for key in ("SMTP_TO", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+        for key in ("SMTP_HOST", "SMTP_TO", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
             for value in ("", None):
                 with self.subTest(missing=key, unset=value is None):
                     output = self.run_notify_test(2, **{key: value})
                     self.assertIn(key, output)
-                    self.assertIn("not configured" if key == "SMTP_TO" else "must be set together", output)
+                    self.assertIn("not configured" if key.startswith("SMTP_") else "must be set together", output)
 
     def test_missing_channels_are_reported_together(self) -> None:
         for mail_to in (SMTP_TO, ""):
@@ -119,6 +120,10 @@ class NotificationDeliveryTest(unittest.TestCase):
                 output = self.run_notify_test(2, SMTP_TO=mail_to, TELEGRAM_BOT_TOKEN="", TELEGRAM_CHAT_ID="")
                 self.assertEqual("SMTP_TO is not configured" in output, not mail_to)
                 self.assertIn("must both be configured", output)
+
+    def test_invalid_headers_stop_both_deliveries(self) -> None:
+        for key, value in (("SMTP_TO", SMTP_TO + "\nCc: extra"), ("FLY_APP_NAME", "app\rBcc: extra")):
+            self.assertIn("Invalid mail header", self.run_notify_test(2, **{key: value}))
 
     def test_malformed_telegram_credentials_fail_before_delivery(self) -> None:
         for key, value in (("TELEGRAM_BOT_TOKEN", "123456:"), ("TELEGRAM_CHAT_ID", "@invalid-id")):
@@ -129,9 +134,10 @@ class NotificationDeliveryTest(unittest.TestCase):
         for code in (47, 124):
             with self.subTest(exit_code=code):
                 output = self.run_notify_test(
-                    1, MAIL_EXIT=str(code), MAIL_STDERR=f"relay rejected {SMTP_PASSWORD} for {SMTP_TO}\n",
+                    1, MAIL_EXIT=str(code), MAIL_STDERR=f"private relay diagnostic {SMTP_PASSWORD} for {SMTP_TO}\n",
                 )
                 self.assertIn(f"Alert email failed (exit {code})", output)
+                self.assertNotIn("private relay diagnostic", output)
                 self.assertNotIn("Alert email sent", output)
                 self.assertIn("Telegram notification sent", output)
 
@@ -238,27 +244,14 @@ class SmtpSinkBindingTest(unittest.TestCase):
                 smtp_sink.read_message(reader)
 
     def test_message_limits_reject_oversized_data(self) -> None:
+        line = b"x" * 1024 + b"\r\n"
         cases = (
-            (
-                b"x" * (smtp_sink.MAX_LINE_BYTES + 1) + b"\r\n.\r\n",
-                "line exceeds",
-            ),
-            (
-                (b"x" * 1024 + b"\r\n")
-                * (smtp_sink.MAX_MESSAGE_BYTES // 1026 + 1)
-                + b".\r\n",
-                "message exceeds",
-            ),
-            (
-                b"x\r\n" * (smtp_sink.MAX_MESSAGE_LINES + 1) + b".\r\n",
-                "too many lines",
-            ),
+            (b"x" * (smtp_sink.MAX_LINE_BYTES + 1) + b"\r\n.\r\n", "line exceeds"),
+            (line * (smtp_sink.MAX_MESSAGE_BYTES // len(line) + 1) + b".\r\n", "message exceeds"),
+            (b"x\r\n" * (smtp_sink.MAX_MESSAGE_LINES + 1) + b".\r\n", "too many lines"),
         )
-
         for payload, message in cases:
-            with self.subTest(message=message), self.assertRaisesRegex(
-                ValueError, message
-            ):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
                 smtp_sink.read_message(io.BytesIO(payload))
 
 
