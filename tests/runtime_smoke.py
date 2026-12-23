@@ -423,7 +423,7 @@ expect_exit 0 check-freshness
 grep -qx state=ok "$status"
 rm /tmp/stub/flock
 sqlite3 /data/db.sqlite3 "{RESTORE_SQL}"
-printf fixture >/data/rsa_key.pem
+su-exec vaultwarden openssl genrsa -out /data/rsa_key.pem 2048 2>/dev/null
 printf 'state=ok\nlast_success=%s\n' "$now" >"$status"
 cat >/tmp/stub/curl <<'CURL'
 #!/bin/sh
@@ -527,9 +527,7 @@ fi
     )
 
 
-def check_snapshot_argument_boundaries(image: str) -> None:
-    """Resolve once, then use that exact ID for sizing and the isolated restore."""
-    script = r"""
+RESTORE_FIXTURE = r"""
 chown -R vaultwarden:vaultwarden /data
 mkdir /tmp/stub
 cat >/tmp/stub/restic <<'EOF'
@@ -542,7 +540,13 @@ case "$1" in
         if [ -n "${STAGE:-}" ]; then
             mkdir -p "$3/data"
             cp /data/backup.bak "$3/data/backup.bak"
-            printf restored >"$3/data/rsa_key.pem"
+            cp /tmp/valid.pem "$3/data/rsa_key.pem"
+            mkdir "$3/data/attachments"
+            printf new >"$3/data/attachments/item"
+            printf extra >"$3/data/added"
+            printf '{}' >"$3/data/config.json"
+            if [ "$STAGE" = corrupt ]; then printf broken >"$3/data/rsa_key.pem"; fi
+            if [ "$STAGE" = invalid ]; then printf broken >"$3/data/config.json"; fi
             if [ "$STAGE" = unsafe ]; then touch "$3/data/db.sqlite3-wal"; fi
         fi ;;
 esac
@@ -553,24 +557,100 @@ id=$(printf '01234567%056d' 0)
 export SNAPSHOTS="[{\"short_id\":\"01234567\",\"id\":\"$id\"}]" STATS='{"total_size":1024}'
 sqlite3 /data/backup.bak 'CREATE TABLE users(id); CREATE TABLE __diesel_schema_migrations(id);'
 chown vaultwarden:vaultwarden /data/backup.bak
+su-exec vaultwarden openssl genrsa -out /tmp/valid.pem 2048 2>/dev/null
 expect_failure() {
     rm -f /tmp/restic-args
     rc=0
     "$@" >/tmp/restore.log 2>&1 || rc=$?
     [ "$rc" = 2 ]
 }
+"""
+
+
+def check_restore_commit(image: str) -> None:
+    script = RESTORE_FIXTURE + r"""
+printf live >/data/db.sqlite3
+printf prev >/data/rsa_key.pem
+mkdir /data/attachments
+printf old >/data/attachments/item
+printf wal >/data/db.sqlite3-wal
+original() {
+    grep -qx live /data/db.sqlite3
+    grep -qx prev /data/rsa_key.pem
+    grep -qx old /data/attachments/item
+    grep -qx wal /data/db.sqlite3-wal
+    [ ! -e /data/added ]
+}
+cat >/tmp/stub/mv <<'EOF'
+#!/bin/sh
+case "$*" in
+    *' /data/restore-pending') [ -z "$FAIL_PUBLISH" ] || exit 1 ;;
+    *' /data/db.sqlite3')
+        if [ -f /data/added ]; then touch /tmp/interrupted; exit 1; fi ;;
+esac
+exec /bin/mv "$@"
+EOF
+chmod +x /tmp/stub/mv
+STAGE=yes FAIL_PUBLISH=yes RESTORE_CONFIRM=yes expect_failure /restic.sh restore 01234567
+original
+[ ! -e /data/restore-pending ] && [ ! -e /data/restore-staging ] || exit 1
+STAGE=yes RESTORE_CONFIRM=yes /restic.sh restore 01234567 >/tmp/restore.log 2>&1
+grep -Fxq "restore --target /data/restore-staging -- $id" /tmp/restic-args
+original
+[ -d /data/restore-pending ]
+RESTORE_CONFIRM=yes expect_failure /restic.sh restore latest
+grep -Fq 'Restore already pending' /tmp/restore.log
+mkdir /data/db.sqlite3-shm
+if /entrypoint.sh true; then exit 1; fi
+original
+rmdir /data/db.sqlite3-shm
+if /entrypoint.sh touch /tmp/started; then exit 1; fi
+[ -f /tmp/interrupted ]
+[ ! -e /tmp/started ]
+original
+rm /tmp/stub/mv
+# Model a power loss between saving the old key and completing the swap.
+mv /data/rsa_key.pem /data/restore-pending/saved/
+touch /data/restore-pending/moving/rsa_key.pem
+mv /data/restore-pending/data/rsa_key.pem /data/rsa_key.pem
+printf broken >/data/config.json
+/entrypoint.sh true
+grep -qx '{}' /data/config.json
+[ "$(stat -c %a /data/config.json)" = 600 ]
+cmp /data/rsa_key.pem /tmp/valid.pem
+grep -qx new /data/attachments/item
+grep -qx extra /data/added
+[ ! -e /data/restore-pending ]
+[ ! -e /data/restore-staging ]
+[ ! -e /data/db.sqlite3-wal ]
+[ "$(sqlite3 -readonly /data/db.sqlite3 'SELECT count(*) FROM users')" = 0 ]
+mkdir -p /data/restore-staging/.managed /data/restore-staging/saved
+touch /data/restore-staging/saved/old
+/entrypoint.sh true
+[ ! -e /data/restore-staging ]
+mkdir /data/restore-staging
+/entrypoint.sh true
+[ ! -e /data/restore-staging ]
+mkdir /data/restore-staging
+touch /data/restore-staging/foreign
+/entrypoint.sh true
+[ -f /data/restore-staging/foreign ]
+"""
+    expect_shell(image, script, "staged restore, rollback and restart", "restore transaction failed")
+
+
+def check_snapshot_argument_boundaries(image: str) -> None:
+    script = RESTORE_FIXTURE + r"""
 # A pre-existing backup cannot make a snapshot with no database succeed.
 RESTORE_CONFIRM=yes expect_failure /restic.sh restore 01234567
 STAGE=unsafe RESTORE_CONFIRM=yes expect_failure /restic.sh restore 01234567
+STAGE=corrupt RESTORE_CONFIRM=yes expect_failure /restic.sh restore 01234567
+grep -Fq 'RSA key' /tmp/restore.log
+STAGE=invalid RESTORE_CONFIRM=yes expect_failure /restic.sh restore 01234567
+grep -Fq 'snapshot paths' /tmp/restore.log
 [ ! -e /data/db.sqlite3-wal ]
 [ ! -e /data/restore-pending ]
 [ ! -e /data/rsa_key.pem ]
-STAGE=yes RESTORE_CONFIRM=yes /restic.sh restore 01234567 >/tmp/restore.log 2>&1
-grep -Eq "^restore --target /tmp/restic-restore\..* -- $id$" /tmp/restic-args
-[ -f /data/restore-pending ]
-[ "$(cat /data/rsa_key.pem)" = restored ]
-if RESTORE_CONFIRM=yes /restic.sh restore latest; then exit 1; fi
-rm /data/restore-pending
 for ref in latest 01234567; do
     expect_failure /restic.sh restore-test "$ref"
     grep -Fxq "snapshots --json -- $ref" /tmp/restic-args
@@ -610,7 +690,7 @@ export PATH="/tmp/stub:$PATH" RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/re
 mkdir /data/attachments
 ln -s /data/attachments /data/linked
 printf keep >/data/attachments/not-a-log.log
-for dir in / /data /tmp /data/attachments /data/attachments/private /data/linked '/data/*' /data/logs/..; do
+for dir in / /data /tmp /data/attachments /data/attachments/private /data/linked '/data/*' /data/logs/.. /data/restore-pending /data/restore-staging/logs; do
     rc=0
     RESTIC_LOG_DIR="$dir" RESTIC_LOG_MAX_BYTES=1 /restic.sh check-disk >/tmp/result 2>&1 || rc=$?
     [ "$rc" = 2 ]
@@ -625,7 +705,7 @@ reject_backup() {
     grep -qx state=failed /data/backup-status.txt
     [ ! -e /tmp/backend-called ]
 }
-printf 'fixture' >/data/rsa_key.pem
+su-exec vaultwarden openssl genrsa -out /data/rsa_key.pem 2048 2>/dev/null
 reject_backup
 [ ! -e /data/db.sqlite3 ]
 : >/data/db.sqlite3
@@ -636,6 +716,10 @@ sqlite3 /data/db.sqlite3 'create table __diesel_schema_migrations(id);'
 : >/data/rsa_key.pem
 reject_backup
 printf 'fixture' >/data/rsa_key.pem
+reject_backup
+grep -Fq 'RSA key' /tmp/backup.log
+rm /data/rsa_key.pem
+su-exec vaultwarden openssl genrsa -out /data/rsa_key.pem 2048 2>/dev/null
 touch /data/restore-pending
 printf pending >/data/backup.bak
 reject_backup
@@ -654,8 +738,7 @@ mkdir -p /data/restic-logs /tmp/stub
 chown -R vaultwarden:vaultwarden /data
 sqlite3 /data/db.sqlite3 \
     "CREATE TABLE users(id); CREATE TABLE __diesel_schema_migrations(id); PRAGMA ignore_check_constraints=ON; CREATE TABLE t(v INTEGER CHECK(v > 0)); INSERT INTO t VALUES(-1);"
-printf 'test key\n' >/data/rsa_key.pem
-chown vaultwarden:vaultwarden /data/rsa_key.pem
+su-exec vaultwarden openssl genrsa -out /data/rsa_key.pem 2048 2>/dev/null
 printf '%s\n' \
     '#!/bin/sh' \
     'printf "%s\\n" "$*" >>/tmp/restic-calls' \
@@ -817,7 +900,7 @@ set -eu
 rm -rf /data/* /tmp/stub /tmp/post-trim.log /tmp/heartbeat-calls
 mkdir -p /data/restic-logs /tmp/stub; chown vaultwarden:vaultwarden /data /data/restic-logs
 sqlite3 /data/db.sqlite3 'create table users(id); create table __diesel_schema_migrations(id);'
-printf fixture >/data/rsa_key.pem
+su-exec vaultwarden openssl genrsa -out /data/rsa_key.pem 2048 2>/dev/null
 printf 'state=unknown\nupdated_at=0\nlast_success=0\nmessage=seed\n' >/data/backup-status.txt; chown vaultwarden:vaultwarden /data/backup-status.txt
 printf '%s\n' \
     '#!/bin/sh' \
@@ -856,7 +939,7 @@ sed 's/^    if ! trim_logs; then$/    if false; then/' /restic.sh >/tmp/restic-m
 chmod +x /tmp/restic-mutated.sh
 rm -rf /data/*; mkdir -p /data/restic-logs; chown vaultwarden:vaultwarden /data /data/restic-logs
 sqlite3 /data/db.sqlite3 'create table users(id); create table __diesel_schema_migrations(id);'
-printf fixture >/data/rsa_key.pem
+su-exec vaultwarden openssl genrsa -out /data/rsa_key.pem 2048 2>/dev/null
 printf 'state=unknown\nupdated_at=0\nlast_success=0\nmessage=seed\n' >/data/backup-status.txt; chown vaultwarden:vaultwarden /data/backup-status.txt
 rm -f /tmp/heartbeat-calls
 rc=0
@@ -1185,7 +1268,7 @@ def check_required_tools(image: str) -> None:
     # setsid gives every captured command its own session, so the timeout can
     # signal the whole tree instead of the direct child BusyBox `timeout`
     # reaches.
-    required = "bash caddy curl mail msmtp restic setsid sqlite3 su-exec tini supercronic".split()
+    required = "bash caddy curl mail msmtp openssl restic setsid sqlite3 su-exec tini supercronic".split()
     missing = docker(
         "run",
         "--rm",
@@ -1390,7 +1473,7 @@ case "$reason" in
     mixed|schema|corrupt) grep -q 'not a readable database' /tmp/log ;;
     source_link) [ -L /data/backup.bak ]; grep -q 'refusing symlinked' /tmp/log ;;
     target_link|directory)
-        grep -q '/data/db.sqlite3 is not a regular file' /tmp/log
+        grep -q 'Unsafe database or sidecar path' /tmp/log
         [ -f /data/backup.bak ]
         [ ! -e /data/db.sqlite3/db.sqlite3.new ] ;;
 esac
@@ -1492,8 +1575,9 @@ RESTIC_PASSWORD=selftest RESTIC_REPOSITORY=/tmp/restore-policy-repo RESTORE_CONF
     /restic.sh restore latest >/tmp/install.log 2>&1
 [ ! -e "$RESTIC_LOG_DIR/fixture.log" ]
 cmp /data/backup-status.txt /tmp/previous-status
-cmp /data/backup.bak /tmp/previous-copy
-[ -f /data/restore-pending ]
+[ ! -e /data/backup.bak ]
+cmp /data/restore-pending/data/db.sqlite3 /tmp/previous-copy
+cmp /data/restore-pending/data/rsa_key.pem /data/rsa_key.pem
 [ -z "$(find /tmp -maxdepth 1 -name 'restic-restore.*')" ]
 """
     result = shell_in(container, script, check=False)
@@ -1588,14 +1672,11 @@ def check_entrypoint_symlink_safety(image: str) -> None:
 def check_legacy_mail_log_removed(image: str) -> None:
     """A legacy mailer log must be removed without following a link."""
     container = scratch(image, f"mail-log-{os.getpid()}")
-    shell_in(
-        container,
-        "mkdir -p /data/restic-logs /target\n"
-        "printf sentinel > /target/mail.log\n"
-        "chmod 0644 /target/mail.log\n"
-        "chown root:root /target/mail.log\n"
-        "ln -s /target/mail.log /data/restic-logs/msmtp.log\n",
-    )
+    shell_in(container, """mkdir -p /data/restic-logs /target
+printf sentinel > /target/mail.log
+chmod 0644 /target/mail.log
+chown root:root /target/mail.log
+ln -s /target/mail.log /data/restic-logs/msmtp.log""")
     before = exec_in(container, "stat", "-c", "%u:%g:%a", "/target/mail.log").stdout.strip()
     started = shell_in(container, "/entrypoint.sh true", check=False)
     after = exec_in(container, "stat", "-c", "%u:%g:%a", "/target/mail.log").stdout.strip()
@@ -1709,6 +1790,7 @@ def main() -> int:
     check_freshness_uptime_read_failure(image)
     check_telegram_error_redaction(image)
     check_snapshot_argument_boundaries(image)
+    check_restore_commit(image)
     check_backup_sources(image)
     check_sqlite_integrity_contract(image)
     check_restic_output_and_limit_failures(image)

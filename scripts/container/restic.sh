@@ -1,9 +1,9 @@
 #!/bin/bash
 # shellcheck disable=SC1090
 set -uo pipefail
-ADDRESS_CONFIG=/entrypoint/config.sh
-[ -r "$ADDRESS_CONFIG" ] || ADDRESS_CONFIG="$(dirname "$0")/entrypoint/config.sh"
-. "$ADDRESS_CONFIG"
+modules=/entrypoint
+[ -d "$modules" ] || modules="$(dirname "$0")/entrypoint"
+for module in "$modules"/{config,restore}.sh; do . "$module" || exit 2; done
 
 COMMAND="${1:-}"
 if [ "$(id -u)" = 0 ] && command -v su-exec >/dev/null 2>&1; then
@@ -22,7 +22,6 @@ QUICK_TIMEOUT="${RESTIC_QUICK_TIMEOUT:-60}"
 LONG_TIMEOUT="${RESTIC_LONG_TIMEOUT:-1800}"
 TELEGRAM_BOT_TOKEN="${TELEGRAM_BOT_TOKEN:-}"
 TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
-is_regular_file() { [[ ! -L "$1" && -f "$1" && -s "$1" ]]; }
 
 load_status() {
     local body line key seen=/ success='' LC_ALL=C
@@ -231,12 +230,12 @@ restic_value() {
 }
 
 require_restore_space() {
-    local needed free paths=(/tmp)
+    local needed free path=/tmp
     needed="$(restic_value stats "$1" "CASE WHEN json_type(body,'$.total_size')='integer' THEN body ->> 'total_size' END")" \
         || needed=
     [[ "$needed" =~ ^[1-9][0-9]{0,15}$ ]] || die "Unable to size snapshot"
-    [ "$COMMAND" != restore ] || paths+=(/data)
-    free="$(df -Pk "${paths[@]}" | awk 'NR==2 || (NR>2 && $4<min) {min=$4} END {print min}')" || free=
+    [ "$COMMAND" != restore ] || path=/data
+    free="$(df -Pk "$path" | awk 'NR==2 {print $4}')" || free=
     [[ "$free" =~ ^[0-9]{1,15}$ ]] || die "Unable to read free space for restore"
     (( free * 1024 >= needed + needed / 5 + 67108864 )) || die "Not enough free space for restore"
 }
@@ -340,8 +339,6 @@ finish_backup() {
     fi
 }
 
-# The live database and operational state must never be installed from a snapshot.
-RESERVED=(/data/db.sqlite3{,-journal,-shm,-wal} /data/backup.bak-{journal,shm,wal} /data/{backup-status.txt,restore-pending,restic-logs})
 backup() {
     trap finish_backup EXIT
     lock_database wait
@@ -350,7 +347,7 @@ backup() {
     CURRENT_STEP="Backup inputs"
     [[ ! -e "$DATA/restore-pending" && ! -L "$DATA/restore-pending" && ! -L "$DATA/backup.bak" ]] || die "Refusing to overwrite a pending or linked backup"
     is_regular_file "$DATA/db.sqlite3" || die "Missing SQLite database"
-    is_regular_file "$DATA/rsa_key.pem" || die "Missing RSA key"
+    check_rsa_key "$DATA/rsa_key.pem" || die "Missing or invalid RSA key"
     run "SQLite backup" "$QUICK_TIMEOUT" sqlite3 -readonly "$DATA/db.sqlite3" ".backup $DATA/backup.bak"
     sqlite_integrity_check "SQLite check" "$DATA/backup.bak"
     repository_access true
@@ -369,7 +366,6 @@ backup() {
 
 RESTORE_TMP_DIR=""
 restore() {
-    local path
     if [ "$COMMAND" = restore ]; then
         [[ -n "$1" && "${RESTORE_CONFIRM:-}" = yes ]] || die "In-place restore needs a snapshot and RESTORE_CONFIRM=yes"
         lock_database
@@ -381,26 +377,30 @@ restore() {
     fi
     resolve_snapshot "${1:-latest}"
     require_restore_space "$SNAPSHOT"
-    RESTORE_TMP_DIR="$(mktemp -d /tmp/restic-restore.XXXXXX)" || die "Unable to create restore scratch directory"
+    if [ "$COMMAND" = restore ]; then
+        mkdir /data/restore-staging || die "Cannot reserve restore staging directory"
+        RESTORE_TMP_DIR=/data/restore-staging
+        mkdir "$RESTORE_TMP_DIR/.managed" || die "Cannot mark restore staging directory"
+    else
+        RESTORE_TMP_DIR="$(mktemp -d /tmp/restic-restore.XXXXXX)" || die "Cannot stage restore drill"
+    fi
     run "Restore snapshot" "$LONG_TIMEOUT" restic restore --target "$RESTORE_TMP_DIR" -- "$SNAPSHOT"
-    [[ -d "$RESTORE_TMP_DIR/data" && ! -L "$RESTORE_TMP_DIR/data" ]] || die "Snapshot is missing expected files"
-    is_regular_file "$RESTORE_TMP_DIR/data/rsa_key.pem" || die "Snapshot is missing expected files"
-    for path in "${RESERVED[@]}"; do
-        [[ ! -e "$RESTORE_TMP_DIR$path" && ! -L "$RESTORE_TMP_DIR$path" ]] || die "Snapshot contains reserved runtime files"
-    done
+    check_snapshot_paths "$RESTORE_TMP_DIR" || die "Missing or reserved snapshot paths"
+    check_rsa_key "$RESTORE_TMP_DIR/data/rsa_key.pem" || die "Missing or invalid snapshot RSA key"
     sqlite_integrity_check "Restore SQLite check" "$RESTORE_TMP_DIR/data/backup.bak"
+    mv -T "$RESTORE_TMP_DIR/data/backup.bak" "$RESTORE_TMP_DIR/data/db.sqlite3" || die "Cannot stage database"
     if [ "$COMMAND" = restore-test ]; then
         restore_test "$RESTORE_TMP_DIR"
         return
     fi
-    run "Install restored data" "$LONG_TIMEOUT" cp -a "$RESTORE_TMP_DIR/data/." "$DATA/"
-    touch "$DATA/restore-pending" || die "Cannot mark the restored database for startup"
+    publish_restore "$RESTORE_TMP_DIR" || die "Cannot publish pending restore"
+    RESTORE_TMP_DIR=""
+    sync -f /data || die "Restore pending but synchronization failed. Check the volume before restarting"
     log "Restart the machine to apply the pending restore"
 }
 
 restore_test() {
     local target="$1" boot_log
-    mv -T "$target/data/backup.bak" "$target/data/db.sqlite3" || die "Cannot stage the drill database"
     run "Restore sentinel" "$QUICK_TIMEOUT" sqlite3 "$target/data/db.sqlite3" \
         "CREATE TABLE drill_sentinel(v TEXT); INSERT INTO drill_sentinel VALUES('restore-drill');"
     printf '{"signups_allowed": false}\n' > "$target/restore-drill-config.json" || die "Unable to write the restore drill config"

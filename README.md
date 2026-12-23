@@ -3,7 +3,7 @@
 Fly mounts a persistent volume at `/data`. Caddy proxies requests to Vaultwarden. Supercronic
 runs [scheduled jobs](config/crontab), including encrypted Restic backups.
 
-At startup, the entrypoint validates addresses, prepares the volume, applies any pending database
+At startup, the entrypoint validates addresses, prepares the volume, applies any pending snapshot
 restore and configures mail. Caddy and Supercronic restart independently. Five consecutive exits
 under 60 seconds for either service, or any Vaultwarden exit, stop the container. See [SECURITY.md](SECURITY.md).
 
@@ -79,8 +79,8 @@ Each hour, `backup` runs at minute 17, `check-disk` at 35 and `check-freshness` 
 On day one of each month, `verify` runs at 03:30 and `restore-test` at 04:30 (`Asia/Shanghai`).
 These jobs and backups wait up to `RESTIC_QUICK_TIMEOUT` for the shared lock. Exit 3 means busy.
 
-Before upload, `backup` must validate `/data/db.sqlite3` and `/data/rsa_key.pem`, create
-`/data/backup.bak` with SQLite `.backup` and check the copy's integrity and Vaultwarden schema.
+Before upload, `backup` checks `/data/db.sqlite3` and validates `/data/rsa_key.pem` with OpenSSL. It creates
+`/data/backup.bak` with SQLite `.backup` and checks the copy's integrity and Vaultwarden schema.
 Snapshots include the copy, keys and attachments. They exclude live SQLite files, `icon_cache`,
 backup status and the configured log directory. Restic checks the repository after upload, then
 prunes snapshots, keeping 24 hourly, 7 daily, 4 weekly, 3 monthly and 3 yearly snapshots.
@@ -127,7 +127,7 @@ fly status --app "$FLY_APP" &&
 ```
 
 After a successful drill, pause client writes until restart. Run this once in the same shell.
-The confirmed restore validates the copy and creates `/data/restore-pending` under the backup lock.
+This stages the snapshot on the volume and renames it to `/data/restore-pending` after validation.
 
 ```bash
 fly ssh console --app "$FLY_APP" --machine "${MACHINE_ID:?}" \
@@ -135,8 +135,9 @@ fly ssh console --app "$FLY_APP" --machine "${MACHINE_ID:?}" \
   fly machine restart "$MACHINE_ID" --app "$FLY_APP"
 ```
 
-On startup the entrypoint checks `backup.bak`, replaces `db.sqlite3` and removes the marker on success.
-Check `fly logs --app "$FLY_APP"` for confirmation. A rejected swap leaves the live database in place.
+Live files change only at startup. Each restored top-level entry replaces its old counterpart.
+An interrupted swap blocks startup. Check `fly logs --app "$FLY_APP"`, fix the cause and restart
+to retry. Leave `restore-pending` and `restore-staging` intact for rollback and cleanup.
 
 ## Verification
 

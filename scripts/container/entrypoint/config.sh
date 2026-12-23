@@ -63,6 +63,7 @@ valid_log_directory() {
     [[ "$path" =~ ^(/[A-Za-z0-9_-][A-Za-z0-9_.-]*){2,}$ ]] || return 1
     case "$path/" in
         /data/attachments/*|/data/sends/*|/data/db.sqlite3*|/data/backup.bak*|/data/rsa_key*|/data/config.json/*) return 1 ;;
+        /data/restore-pending/*|/data/restore-staging/*) return 1 ;;
     esac
     while [ -n "$path" ]; do
         [ ! -L "$path" ] || return 1
@@ -160,13 +161,14 @@ audit_addresses() {
 }
 
 # Report only recognized top-level keys. Missing configuration uses the environment.
-config_overrides() {
-    local config=/data/config.json keys
+config_overrides() (
+    cd "$1" || return 1
+    local config=config.json keys
     [ ! -L "$config" ] || return 1
     [ -e "$config" ] || return 0
     [ -f "$config" ] && [ -r "$config" ] || return 1
     keys="$(sqlite3 -batch -bail :memory: "
-        WITH input(doc) AS (SELECT cast(readfile('/data/config.json') AS text))
+        WITH input(doc) AS (SELECT cast(readfile('config.json') AS text))
         SELECT CASE WHEN json_valid(doc) AND json_type(doc) = 'object' THEN
           coalesce((SELECT group_concat(key, ', ' ORDER BY key) FROM json_each(doc)
             WHERE key IN ('admin_token','signups_allowed') OR
@@ -174,11 +176,11 @@ config_overrides() {
           ELSE 'invalid' END FROM input;" 2>/dev/null)" || return 1
     [ "$keys" != invalid ] || return 1
     printf '%s' "$keys"
-}
+)
 
 check_signup_override() {
     local keys
-    cd /data && keys="$(config_overrides)" && [[ ", $keys," != *", signups_allowed,"* ]]
+    keys="$(config_overrides /data)" && [[ ", $keys," != *", signups_allowed,"* ]]
 }
 
 harden_config_json() {
@@ -194,7 +196,7 @@ harden_config_json() {
     [ -f "$config" ] || return 0
     chown vaultwarden:vaultwarden "$config"
     chmod 600 "$config"
-    overriding="$(config_overrides)" || { echo "Invalid or unreadable /data/config.json" >&2; return 1; }
+    overriding="$(config_overrides /data)" || { echo "Invalid or unreadable /data/config.json" >&2; return 1; }
     if [ -n "$overriding" ]; then
         echo "WARNING: /data/config.json overrides these environment variables: ${overriding}" >&2
         echo "WARNING: remove those keys from /data/config.json and restart so the Fly secrets apply" >&2
