@@ -153,7 +153,7 @@ class ActionPinUpdateTest(unittest.TestCase):
     def test_cli_accepts_paginated_api_output_and_rejects_invalid_json(self) -> None:
         def run(payload: str) -> subprocess.CompletedProcess[str]:
             return subprocess.run(
-                [sys.executable, "-B", str(SCRIPT)], input=payload, text=True, capture_output=True
+                [sys.executable, "-B", str(SCRIPT)], input=payload, text=True, capture_output=True, timeout=10
             )
 
         pages = [[file_entry()], [file_entry(COMPOSITE)]]

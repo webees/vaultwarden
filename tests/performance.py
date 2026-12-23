@@ -22,12 +22,12 @@ import sys
 import tempfile
 import time
 import tracemalloc
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts" / "ci"))
-
-import cloudflare_ranges  # noqa: E402
+with patch.object(sys, "path", [str(ROOT / "scripts/ci"), *sys.path]):
+    import cloudflare_ranges
 
 DEFAULT_SAMPLES = 7
 FIXTURE_ROWS = 4096

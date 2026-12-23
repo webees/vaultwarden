@@ -14,7 +14,10 @@ import subprocess
 import tempfile
 import unittest
 
-from tests import smtp_sink
+if __package__:
+    from . import smtp_sink
+else:
+    import smtp_sink
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

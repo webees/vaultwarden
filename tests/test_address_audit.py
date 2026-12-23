@@ -28,8 +28,7 @@ def run_config(
         ["/bin/bash"],
         input=f"{source}\n{command}\n",
         env={key: value for key, value in variables.items() if value is not None},
-        capture_output=True,
-        text=True,
+        capture_output=True, text=True, timeout=10,
     )
 
 
@@ -196,8 +195,7 @@ class BackupAddressAuditTest(unittest.TestCase):
                 "HEALTHCHECK_URL": "",
                 **settings,
             },
-            capture_output=True,
-            text=True,
+            capture_output=True, text=True, timeout=10,
         )
 
     def assert_addresses(
