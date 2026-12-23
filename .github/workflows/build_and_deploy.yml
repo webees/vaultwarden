@@ -183,11 +183,12 @@ jobs:
 
       - name: Assert no pending package upgrades
         env:
-          INDEX_DIGEST: ${{ steps.digest.outputs.index }}
+          AMD64_IMAGE: ${{ steps.digest.outputs.image }}
+          ARM64_IMAGE: ${{ steps.digest.outputs.arm64_image }}
         run: |
           set -euo pipefail
-          image="${REGISTRY}/${IMAGE_NAME}@${INDEX_DIGEST}"
-          for platform in linux/amd64 linux/arm64; do
+          check_packages() {
+            local platform="$1" image="$2"
             export DOCKER_DEFAULT_PLATFORM="$platform"
             echo "$platform packages for $image"
             count="$(scripts/ci/dependencies.sh apk "$image" --count)"
@@ -202,7 +203,9 @@ jobs:
                 { print }
                 END { if (!NR) exit 1 }
               '
-          done
+          }
+          check_packages linux/amd64 "$AMD64_IMAGE"
+          check_packages linux/arm64 "$ARM64_IMAGE"
 
       - name: Runtime smoke test the published image
         env:
