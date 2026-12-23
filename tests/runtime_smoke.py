@@ -54,7 +54,7 @@ X_REAL_IP = ".".join(("198", "51", "100", "12"))
 
 suite = Suite("runtime smoke")
 containers: list[str] = []
-images: list[str] = []
+probes: dict[str, str] = {}
 temp_dirs: list[Path] = []
 
 
@@ -135,10 +135,11 @@ def combined(result: subprocess.CompletedProcess[str]) -> str:
 def cleanup() -> None:
     for name in containers:
         docker("rm", "--force", "--volumes", name, check=False)
-    for image in images:
-        docker("rmi", "--force", image, check=False)
     for path in temp_dirs:
         shutil.rmtree(path, ignore_errors=True)
+    if probes:
+        docker("rmi", "--no-prune", *probes)
+        docker("image", "inspect", *set(probes.values()), "--format", "{{.Id}}")
 
 
 def scratch(image: str, name: str) -> str:
@@ -1257,10 +1258,10 @@ def check_security_headers(container: str) -> None:
 def check_required_tools(image: str) -> None:
     """Verify both sides of the runtime image boundary in one container."""
     script = """
-        for tool in bash caddy curl mail msmtp openssl restic setsid sqlite3 su-exec tini supercronic; do
+        for tool in bash caddy curl msmtp openssl restic setsid sqlite3 su-exec tini supercronic; do
             command -v "$tool" >/dev/null || { echo "missing $tool"; exit 1; }
         done
-        for tool in tmux overmind; do
+        for tool in mail tmux overmind; do
             if command -v "$tool"; then exit 1; fi
         done
         test ! -e /scripts/ci && test ! -L /scripts/ci
@@ -1277,21 +1278,20 @@ def check_apk_stub(work: Path, image: str) -> None:
     ):
         stub.write_text(content)
         stub.chmod(0o755)
-        name = f"deps-{Path(target).name}-{os.getpid()}"
-        docker("create", "--name", name, image)
-        containers.append(name)
-        docker("cp", str(stub), f"{name}:{target}")
-        docker("commit", name, name)
-        images.append(name)
-        result = run(str(REPO_ROOT / "scripts/ci/dependencies.sh"), "apk", name, check=False)
+        container = docker("create", image).stdout.strip()
+        containers.append(container)
+        docker("cp", str(stub), f"{container}:{target}")
+        probe = docker("commit", container).stdout.strip()
+        probes[probe] = image
+        result = run(str(REPO_ROOT / "scripts/ci/dependencies.sh"), "apk", probe, check=False)
         if result.returncode == 1 and expected in result.stderr.splitlines() and not result.stdout:
             suite.ok(f"package probe rejected {expected}")
         else:
             suite.bad(f"package probe did not report {expected}")
 
 
-def check_smtp_delivery(work: Path, image: str) -> None:
-    """Send a failed Restic check through the image's mailer to the STARTTLS sink."""
+def check_smtp_delivery(work: Path, image: str, command: str) -> None:
+    """Check the actual envelope and body without sending a Telegram message."""
     from contextlib import ExitStack
     from email.parser import HeaderParser
 
@@ -1342,11 +1342,15 @@ def check_smtp_delivery(work: Path, image: str) -> None:
         docker("cp", str(cert), f"{container}:/tmp/sink-ca.pem")
         shell_in(container, "cat /tmp/sink-ca.pem >> /etc/ssl/certs/ca-certificates.crt")
 
-        result = exec_in(
-            container, "/restic.sh", "verify", check=False,
-            env={"RESTIC_PASSWORD": "selftest", "RESTIC_REPOSITORY": "/tmp/no-such-repository"},
-        )
-        suite.same("the alert path keeps the failing run's exit status", 2, result.returncode)
+        if command == "verify":
+            title, code = "Repository verification failed", 2
+            env = {"RESTIC_PASSWORD": "selftest", "RESTIC_REPOSITORY": "/tmp/no-such-repository"}
+        else:
+            title, code = "Notification test", 1
+            shell_in(container, r"printf '#!/bin/sh\nexit 7\n' >/usr/local/bin/curl && chmod +x /usr/local/bin/curl")
+            env = {"TELEGRAM_BOT_TOKEN": "1:fixture", "TELEGRAM_CHAT_ID": "-1"}
+        result = exec_in(container, "/restic.sh", command, check=False, env=env)
+        suite.same(f"{command} keeps its failure status", code, result.returncode)
         suite.same("the run recorded the delivery", True, "Alert email sent" in combined(result))
 
         # The sink closes the message file before acknowledging delivery.
@@ -1356,10 +1360,11 @@ def check_smtp_delivery(work: Path, image: str) -> None:
             raise SystemExit("SMTP sink did not finish after the delivery attempt") from None
         if status or not message.is_file() or not message.stat().st_size:
             raise SystemExit("SMTP sink did not accept the alert over STARTTLS")
-        suite.ok("a real alert reached the SMTP sink over STARTTLS")
+        suite.ok(f"{command} delivered mail over STARTTLS")
         headers = HeaderParser().parsestr(message.read_text(encoding="utf-8"))
-        subject = "[Vaultwarden] Repository verification failed"
-        suite.same("the delivered message carries the alert subject", True, headers.get_all("Subject") == [subject])
+        expected = "Repository access FAIL" if command == "verify" else title
+        suite.same(f"{command} delivered its diagnostic", True, expected in headers.get_payload())
+        suite.same("the delivered message carries the alert subject", True, headers.get_all("Subject") == [f"[Vaultwarden] {title}"])
         suite.same("the delivered message is addressed to the configured recipient", True, headers.get_all("To") == [recipient])
         mail_log = shell_in(container, r"""
 log=/data/restic-logs/msmtp.log
@@ -1762,7 +1767,8 @@ def main() -> int:
     check_status_write_failure(image)
     check_app_exit_stops_stack(image)
     check_required_tools(image)
-    check_smtp_delivery(work, image)
+    for command in ("verify", "notify-test"):
+        check_smtp_delivery(work, image, command)
     check_restore_rejections(image)
     check_restore_targets(image)
     check_restore_io_failures(image)

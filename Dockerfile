@@ -38,8 +38,7 @@ RUN set -eu; \
         restic \
         tini \
         sqlite \
-        msmtp \
-        mailx; \
+        msmtp; \
     addgroup -S vaultwarden; \
     adduser -S -G vaultwarden -h /app -s /bin/sh vaultwarden; \
     install -o vaultwarden -g vaultwarden -m 600 /dev/null /etc/msmtprc; \
