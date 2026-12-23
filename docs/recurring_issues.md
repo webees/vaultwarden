@@ -47,6 +47,10 @@ Mutation control: `tests/test_repository_contracts.py:test_missing_timeout_fails
 
 Regression gate: try invalid limits, both timeout binaries, missing tools and a child that ignores TERM.
 
+A timed-out read stopped a local replay at `c9072c1`. `automation_health.py:gh_api` discards partial
+output and retries that GET once (20 seconds, then 5). CLI errors and invalid JSON fail immediately.
+`test_api_retries_only_timed_out_reads` checks the request count and both deadlines.
+
 ## One Address Policy
 
 History: host checks diverged before `0b62eb3`. An address that looks like a DNS name can be numeric.
