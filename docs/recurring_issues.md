@@ -243,9 +243,11 @@ the retry. Ignore only verified maintenance with the dependency check skipped. R
 
 ### Image Promotion
 
-Run `40985898001` was cancelled after publication. Bind the timestamp tag to the produced index,
-verify both Linux images, test the exact amd64 digest and promote that index. Verify the resulting
-index and child before deployment. The promotion test changes each digest independently.
+Run `40985898001` was cancelled after publication. In `51266410273` Docker rejected a second
+platform pull by the same index digest. Bind the timestamp to the built index. Use each Linux
+child from `dependencies.sh manifest` for both its upgrade probe and package inventory.
+Smoke-test amd64 before promoting the index. Check the index and child again before deployment.
+`test_package_count_workflow_gates` checks both references. Promotion tests vary each digest.
 
 ### Documentation-only commits stay outside production builds
 
