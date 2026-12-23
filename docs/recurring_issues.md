@@ -18,18 +18,20 @@ Do not optimize, score, merge, deploy, or claim completion while required eviden
 
 ## Bounded Diagnostics
 
-History: `5cd1219` lost the capture limit. `6751d9e` checked log maintenance only before backup.
+History: `5cd1219` lost the capture limit. `6751d9e` checked retention only before backup.
+In `4d0dedd` hidden logs escaped truncation and a newline in a filename could stall cleanup.
 
 Final decision: cap output before capture and on disk. Separate simultaneous jobs by process ID.
 Check retention before work and before backup success. Bound the directory after short jobs.
-Replace logs atomically, count each file once and keep the failing exit code.
+Replace logs atomically. Count file sizes once per pass, compare whole paths, skip links and
+preserve the current log. Fail if cleanup cannot make progress.
 
 Authority: `scripts/container/restic.sh:trim_logs`, `log` and `run_command`.
 
 Mutation control: `tests/runtime_smoke.py:check_post_backup_trim_failure`.
 
-Regression gate: exercise excess output, failed capture, private modes and cleanup. A maintenance
-failure must prevent backend work or prevent a new success marker, depending on when it occurs.
+Regression gate: `check_log_mode` covers private logs, hidden files and names with newlines.
+Failed capture or cleanup must block backend work or a new success marker.
 
 ## Outbound Network Bounds
 

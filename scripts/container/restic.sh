@@ -132,15 +132,13 @@ stop_process_group() {
     done
 }
 
-timed() { local seconds="$1" pid rc; shift
-    (
-        exec 9>&-
-        setsid timeout -k 30 "$seconds" "$@" & pid=$!
-        wait "$pid"; rc=$?
-        stop_process_group "$pid"
-        exit "$rc"
-    )
-}
+timed() (
+    exec 9>&-
+    setsid timeout -k 30 "$@" & pid=$!
+    wait "$pid"; rc=$?
+    stop_process_group "$pid"
+    exit "$rc"
+)
 
 repository_access() {
     local out rc
@@ -253,11 +251,10 @@ resolve_snapshot() {
 }
 
 run_command() {
-    local show_success="$1" label="$2" timeout_seconds="$3" output rc
-    shift 3
-    CURRENT_STEP="$label"
-    log "$label"
-    output="$(timed "$timeout_seconds" "$@" 2>&1 | tail -c "$MAX_LOG_BYTES")"
+    local show_success="$1" output rc
+    CURRENT_STEP="$2"
+    log "$CURRENT_STEP"
+    output="$(timed "${@:3}" 2>&1 | tail -c "$MAX_LOG_BYTES")"
     rc=$?
     if [ "$rc" != 0 ]; then
         FAIL_EXIT="$rc"
@@ -276,33 +273,36 @@ sqlite_integrity_check() {
     run "$1" "$QUICK_TIMEOUT" bash -c '. /entrypoint/restore.sh; check_database "$1"' sqlite "$2"
 }
 
-log_dir_size() {
-    find "$LOG_DIR" -maxdepth 1 -type f ! -name backup.lock -exec wc -c {} + |
-        LC_ALL=C awk '$2 != "total" {total += $1} END {print total + 0}'
-}
-
 trim_logs() {
-    local file size tmp
-    find "$LOG_DIR" -maxdepth 1 -type f \( -name '*.log' -o -name '*.log.tmp.*' \) -mmin +10080 ! -path "$LOG" -delete \
+    local file tmp
+    find "$LOG_DIR" -maxdepth 1 -type f \( -name '*.log' -o -name '*.log.tmp.*' \) -mmin +10080 ! -path "$LOG" -exec rm {} + \
         || { echo "Warning: could not remove expired logs from $LOG_DIR" >&2; return 1; }
-    for file in "$LOG_DIR"/*.log; do
-        [[ -f "$file" && ! -L "$file" ]] || continue
-        if ! size="$(wc -c < "$file")"; then echo "Warning: cannot enforce the per-file log cap for $file" >&2; return 1; fi
-        [ "$size" -gt "$MAX_LOG_BYTES" ] || continue
+    find "$LOG_DIR" -maxdepth 1 -type f -name '*.log' -size "+${MAX_LOG_BYTES}c" -print0 |
+    while IFS= read -r -d '' file; do
+        [[ ! -L "$file" && -f "$file" ]] || return 1
         tmp="$(mktemp "$file.tmp.XXXXXX")" || return 1
         if ! tail -c "$MAX_LOG_BYTES" "$file" > "$tmp" || ! mv "$tmp" "$file"; then rm -f "$tmp"; return 1; fi
-    done
+    done || { echo "Warning: cannot enforce the per-file log cap" >&2; return 1; }
     enforce_log_budget
 }
 
 enforce_log_budget() {
-    local total oldest
-    if ! total="$(log_dir_size)"; then echo "Warning: cannot read ${LOG_DIR}; the log directory cap was not checked" >&2; return 1; fi
-    while [ "$total" -gt "$MAX_LOG_DIR_BYTES" ]; do
-        oldest="$(find "$LOG_DIR" -maxdepth 1 -type f \( -name '*.log' -o -name '*.log.tmp.*' \) ! -path "$LOG" -exec ls -1tr {} + 2>/dev/null | head -n 1)"
-        if [ -z "$oldest" ] || ! rm -f "$oldest" || ! total="$(log_dir_size)"; then
-            echo "Warning: cannot trim $LOG_DIR to its byte cap" >&2; return 1
-        fi
+    local total oldest file size=(-c %s)
+    [[ $OSTYPE != darwin* ]] || size=(-f %z)
+    while :; do
+        total="$(find "$LOG_DIR" -maxdepth 1 -type f ! -name backup.lock -exec stat "${size[@]}" {} + |
+            LC_ALL=C awk '{total += $1} END {printf "%.0f\n", total}')" || return 1
+        [[ $total =~ ^[0-9]{1,18}$ ]] || return 1
+        # Compare paths directly. Line-oriented output cannot represent every filename.
+        oldest=
+        for file in "$LOG_DIR"/{*,.*}; do
+            [[ ! -L "$file" && -f "$file" && "$file" != "$LOG_DIR/backup.lock" ]] || continue
+            [[ -r "$file" ]] || { echo "Warning: cannot enforce the per-file log cap" >&2; return 1; }
+            [[ "$file" != "$LOG" && ( ${file##*/} == *.log || ${file##*/} == *.log.tmp.* ) ]] || continue
+            if [[ ! $oldest || "$file" -ot "$oldest" ]]; then oldest=$file; fi
+        done
+        [ "$total" -le "$MAX_LOG_DIR_BYTES" ] && return 0
+        if [[ ! $oldest ]] || ! rm "$oldest" || [[ -e "$oldest" ]]; then return 1; fi
     done
 }
 
