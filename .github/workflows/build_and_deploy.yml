@@ -247,10 +247,7 @@ jobs:
               if run.get("status") != "completed" or run.get("conclusion") != "success":
                   sys.exit("Newer schedule has no successful result")
               payload = gh_api(f"{actions}/runs/{run['id']}/jobs?per_page=100")
-              if not verified_jobs(payload, workflow, "rebuild_check", "success") or any(
-                  type(job.get("run_id")) is not int or job["run_id"] != run["id"]
-                  for job in payload["jobs"]
-              ):
+              if not verified_jobs(payload, run["id"], workflow, "rebuild_check", "success"):
                   sys.exit("Inconsistent jobs for newer schedule")
               return any(j["name"] == "build" and j["conclusion"] == "skipped" for j in payload["jobs"])
 

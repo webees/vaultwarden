@@ -238,11 +238,14 @@ At `0fece6b` it hid invalid times and states, and a newer success hid a stalled 
 times and status against the response time before filtering. Block retries and alert suppression
 if any matching run is overdue and still active. Other valid schedules keep their own deadlines.
 
-At `63cc687` a successful job masked a contradictory one. Verify all jobs, including skips.
-Cleanup and watchdog are mutually exclusive. Older runs lack `registry_window`. Allow one
-recovery per stale interval. If the first 100 runs omit the target, require a complete history.
-At `b9b972d` manual drills consumed retries. Ignore only proven maintenance with the check skipped.
-Keep `scripts/ci/automation_health.py` and `tests/test_automation_health.py` in sync with workflow changes.
+At `63cc687` a successful job masked a contradictory one. At `92595d4` only promotion checked
+job ownership. For monitoring, recovery and promotion, `scripts/ci/automation_health.py:verified_jobs`
+requires every job, even a skipped one, to carry the requested integer `run_id`. Cleanup and
+watchdog are mutually exclusive. Older runs lack `registry_window`.
+
+Allow one recovery per stale interval. Require complete history when the first 100 runs omit
+the target. At `b9b972d` manual drills consumed retries. Exempt only proven maintenance with
+the dependency check skipped. Cover mixed runs in `tests/test_automation_health.py`.
 
 ### Image Promotion
 
