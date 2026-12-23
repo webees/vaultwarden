@@ -10,10 +10,19 @@ set -euo pipefail
 
 audit_addresses
 prepare_filesystem
-harden_config_json
-if [ -f /data/restore-pending ]; then
-    apply_pending_restore
+if [ -L /data/restore-pending ]; then
+    echo 'Refusing a linked restore marker' >&2
+    exit 1
 fi
+if [ -d /data/restore-pending ] || [ -d /data/restore-staging ]; then
+    su-exec vaultwarden:vaultwarden bash -eu -c '
+        . /entrypoint/config.sh
+        . /entrypoint/restore.sh
+        if [ -d /data/restore-pending ]; then apply_staged_restore; fi
+        cleanup_staging'
+fi
+if [ -f /data/restore-pending ]; then apply_pending_restore; fi
+harden_config_json
 configure_smtp
 
 if [ "$#" -eq 0 ]; then
