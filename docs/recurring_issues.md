@@ -123,23 +123,26 @@ Replace the file atomically and sync the directory. Route changes through the pr
 
 Authority: `scripts/ci/cloudflare_ranges.py:sync_ranges`.
 
-Mutation control: `tests/test_recurring_gate.py:test_cloudflare_truncation_mutation_allows_unsafe_update`.
+Mutation control: `tests/test_cloudflare_ranges.py:test_cloudflare_truncation_mutation_allows_unsafe_update`.
 
 Regression gate: test truncation, wrong families, overlaps, limits, retries and failed writes or syncs.
 
 ## Privacy And Public History
 
 History: `0ab0f23` through `c690cac` removed identifiers from tracked files and history.
+The original patch check missed binary files and changes made only during a merge.
 
 Final decision: use reserved examples. Keep private configuration, identities and logs outside Git.
 Classify public registry data, official ranges and synthetic fixtures separately from production data.
 
 Authority: `tests/test_recurring_gate.py:scan_for_sensitive_data`.
 
-Mutation control: `tests/test_recurring_gate.py:test_privacy_mutation_detects_planted_identifier`.
+Mutation control: `tests/test_recurring_gate.py:test_privacy_mutation_detects_planted_identifier`
+and `test_removed_binary_in_merge_is_detected`.
 
-Regression gate: check tracked files and reachable patches and messages. Record expired logs,
-inaccessible caches and other evidence gaps separately. A pattern scan cannot establish absence.
+Regression gate: reject shallow clones. Check tracked paths and contents, commit messages and
+reachable patches, including binary files and merges against their first parent. Report unavailable
+logs and caches separately. A clean result covers only the checked patterns and local references.
 
 ## Script Boundary
 

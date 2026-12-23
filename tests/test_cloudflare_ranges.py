@@ -186,11 +186,18 @@ class CloudflareRangeSyncTest(unittest.TestCase):
         network = "2606:4700::/32"
         with self.assertRaisesRegex(ValueError, "expected IPv4, got IPv6"):
             cloudflare_ranges._parse_range_list(network + "\n", 4, "audit")
-        with mock.patch.dict(sys.modules):
-            changes = (("if network.version != version:", "if False:"),)
-            mutated = load_mutated_module(SCRIPT, changes, self.root)
-            parsed = mutated._parse_range_list(network + "\n", 4, "audit")
+        mutated = load_mutated_module(SCRIPT, "if network.version != version:", "if False:")
+        parsed = mutated._parse_range_list(network + "\n", 4, "audit")
         self.assertEqual(parsed, (ipaddress.ip_network(network),))
+
+    def test_cloudflare_truncation_mutation_allows_unsafe_update(self) -> None:
+        inputs = (upstream(IPV4[:9]), upstream(IPV6_ALL))
+        self.assert_rejected(*inputs, "below minimum 10")
+        mutated = load_mutated_module(SCRIPT, "if len(ipv4) < MIN_IPV4_RANGES:", "if False:")
+        result = mutated.sync_ranges(self.path, *inputs)
+        self.assertTrue(result.changed)
+        self.assertEqual(result.ipv4_count, 9)
+        self.assert_rules(IPV4[:9], IPV6_ALL)
 
     def test_truncated_but_valid_lists_fail_closed(self) -> None:
         for ipv4, ipv6, message in (
