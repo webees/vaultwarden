@@ -1,45 +1,68 @@
 # Contributing
 
+Report suspected vulnerabilities [privately](SECURITY.md#reporting). For other changes in behavior,
+open an issue with expected and actual results. Use a `codex/` branch. Write commits and PRs in English.
+
 ## Before Changing Code
 
-For security concerns, follow [private reporting](SECURITY.md#reporting) first.
-Open a public issue for other behavior changes.
+| Change | Where it belongs |
+| --- | --- |
+| Container startup, services and backups | [Runtime scripts](scripts/container/) and [configuration](config/) |
+| Dependency checks and delivery tools | [CI scripts](scripts/ci/) and [workflows](.github/workflows/) |
+| Regression tests | [Python tests](tests/) and the [decision record](docs/recurring_issues.md) |
 
-Use a `codex/` feature branch. Write commits and pull requests in English. Explain the problem,
-the smallest fix and how you verified it. Put runtime scripts in `scripts/container/`, which the
-Dockerfile copies into the image. Keep automation in `scripts/ci/`, outside the build context.
-Keep executables out of the top level of `scripts/`.
+Keep executables out of the top level of `scripts/`. The [Dockerfile](Dockerfile) copies runtime
+scripts into the image. [.dockerignore](.dockerignore) excludes CI scripts, documentation and tests.
 
 ## Required Checks
 
-Run the checks from the repository root. In a shallow clone, run `git fetch --unshallow`
-first so the history test can inspect all commits. If the Git log and patches exceed 32 MiB,
-review the size increase before changing the input limit.
-The [Validate workflow](.github/workflows/validate.yml) also checks workflow syntax and SMTP configuration.
+Use Bash from the repository root. For a shallow clone, run `git fetch --unshallow` first. The
+history check needs all commits and stops if its input exceeds 32 MiB. Investigate unexpected growth.
+
+### Scripts and unit tests
+
+Use Python 3.11 or later to match CI's TOML check. Install Git, OpenSSL, jq, ShellCheck and GNU
+`timeout` (or `gtimeout` on macOS).
 
 ```bash
-shellcheck scripts/container/*.sh scripts/container/entrypoint/*.sh
-shellcheck scripts/ci/*.sh
-PYTHONPYCACHEPREFIX="${TMPDIR:-/tmp}/vaultwarden-pycache" python3 -m py_compile scripts/ci/*.py tests/*.py
-TMPDIR=/tmp python3 -IB -m unittest discover -s tests -p 'test_*.py'
-docker build --tag vaultwarden:local .
-PYTHONDONTWRITEBYTECODE=1 TMPDIR=/tmp python3 tests/runtime_smoke.py vaultwarden:local
-PYTHONDONTWRITEBYTECODE=1 TMPDIR=/tmp python3 tests/performance.py vaultwarden:local
+shellcheck scripts/ci/*.sh scripts/container/*.sh scripts/container/entrypoint/*.sh &&
+  PYTHONPYCACHEPREFIX=/tmp/vaultwarden-pycache python3 -m py_compile scripts/ci/*.py tests/*.py &&
+  TMPDIR=/tmp python3 -IB -m unittest discover -s tests -p 'test_*.py'
 ```
 
-Cover changes to startup, Caddy, backups, restores, notifications or image contents in the runtime
-smoke suite. Test accepted and rejected inputs, failure behavior, side effects and cleanup.
-Check documented commands, defaults, paths and permissions against the implementation.
+### Image and performance
 
-To compare images on one host, run `tests/performance.py` twice. Append `--write-baseline` and a
-path under `/tmp` for the reference image. Use `--baseline` with that path for the candidate.
+Start Docker. Build once and run both suites. The SMTP test uses a local STARTTLS receiver
+with synthetic credentials.
+
+```bash
+docker build --tag vaultwarden:local . &&
+  TMPDIR=/tmp python3 -IB tests/runtime_smoke.py vaultwarden:local &&
+  TMPDIR=/tmp python3 -IB tests/performance.py vaultwarden:local
+```
+
+For a same-host comparison, append `--write-baseline` and a fresh path under `/tmp` to the
+reference run. Pass `--baseline` with that path to the candidate. Compare medians and check each budget.
 
 ## Pull Requests
 
-Keep the diff focused. Exclude credentials, deployment identifiers, private logs, generated files,
-caches and unrelated refactors. Address review findings with new commits or document any
-`--force-with-lease` update. Run all required checks.
+- Explain the failure, the smallest fix and the evidence. Test accepted and rejected inputs, side
+  effects and cleanup. Cover runtime changes in [the smoke suite](tests/runtime_smoke.py).
+- Check commands, defaults, paths and permissions against the implementation. Record recurring
+  failures with a test that catches the old behavior.
+- Exclude credentials, deployment identifiers, private logs, generated files and unrelated changes.
+- Address review feedback with follow-up commits. Wait for [Validate](.github/workflows/validate.yml)
+  on the current head. It also checks workflow syntax and both SMTP configuration paths.
 
-[Dependabot](.github/dependabot.yml) checks GitHub Actions daily. The dependency workflow uses
-`pull_request_target` to validate pin changes against the trusted base revision. Only changes to
-the same action's commit SHA and accompanying version comment qualify for automatic merge.
+## Automated updates
+
+[Dependency Updates](.github/workflows/dependency_updates.yml) checks Vaultwarden, Supercronic,
+Alpine packages and Cloudflare ranges every two hours. After a successful build on `main`, the check
+skips the published image probe to avoid a rebuild loop.
+
+The weekly build runs only when the published amd64 image has pending package upgrades.
+Pending upgrades on either platform block promotion. Build logs list installed packages by digest.
+
+[Dependabot](.github/dependabot.yml) checks GitHub Actions daily. The `pull_request_target` job
+uses the trusted base revision. Only changes to the same action's pinned commit and accompanying
+version comment qualify for automatic merge. Required checks still apply.

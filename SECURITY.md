@@ -1,34 +1,55 @@
 # Security Policy
 
-## Support and Scope
-
-Security fixes target the latest commit on `main`. Support covers this repository's image build,
-startup and supervision scripts, proxy rules, address checks, backups, restores, notifications and tests.
-Older images and deployment forks are outside this scope.
-
 ## Reporting
 
-Use the repository's private GitHub Security Advisory form for suspected vulnerabilities.
-Keep details out of public issues and pull requests. Exclude credentials, production identifiers,
-personal data and raw logs from reports.
+Select [Report a vulnerability](https://github.com/webees/vaultwarden/security/advisories/new) to
+contact maintainers privately. Keep suspected vulnerabilities out of public issues and pull requests.
 
-Include the commit or image digest, deployment model, reproduction steps, impact and minimal
-redacted evidence. Prefer a disposable deployment. Test only systems and data you have permission to use.
-Maintainers acknowledge complete reports, validate them and coordinate disclosure after a fix.
+- Include the commit or image digest, deployment model, impact and steps to reproduce.
+- Use synthetic data in a disposable environment you control.
+- Redact the evidence. Omit credentials, real hostnames, personal data, Machine IDs and raw logs.
 
-Report upstream Vaultwarden issues privately to that project as well. Follow each dependency's
-security policy for issues in its code.
+Maintainers acknowledge complete reports, verify the behavior and coordinate disclosure after a fix.
+For an upstream issue, also follow the affected project's private reporting policy.
+
+## Support and Scope
+
+Fixes target the latest commit on `main`. This policy covers the image build, startup scripts,
+proxy rules, address checks, backups, restores, notifications and tests in this repository.
+Older images and deployment forks are outside its scope.
 
 ## Runtime Boundaries
 
-The entrypoint starts as root to prepare the volume and mail configuration. It sets directories
-under `/data` to `0700` and regular files to `0600`. Services run as `vaultwarden`.
+### Request boundary
 
-Protect `/admin` and `/admin/*` with Cloudflare Access and set a strong, independent `ADMIN_TOKEN`.
-Caddy requires a source in the [Cloudflare ranges](config/cloudflare_ips.caddy) and checks
-`Cf-Access-Jwt-Assertion` for presence only. Cloudflare Access must authenticate users and enforce policy.
-Caddy uses `CF-Connecting-IP` for Cloudflare traffic and `Fly-Client-IP` for direct Fly traffic.
+Fly terminates HTTPS. [Caddy](config/Caddyfile) forwards `/alive` before checking the host so Fly
+can probe the service. Other requests require a host listed in `CADDY_DOMAINS`.
 
-The [Caddyfile](config/Caddyfile) defines response headers and access log filters. The filters
-remove selected credential and forwarding headers, the referrer and query values. Paths and other
-request metadata can remain. Restrict access to logs and to the mailbox that receives run logs.
+**Protect `/admin` and `/admin/*` with Cloudflare Access.** Allow only administrators and keep
+a strong, independent Vaultwarden `ADMIN_TOKEN`.
+
+- **Cloudflare Access** authenticates the user and enforces the policy.
+- **Caddy** requires a source in the [Cloudflare ranges](config/cloudflare_ips.caddy) and the
+  `Cf-Access-Jwt-Assertion` header on admin routes. It does not verify JWT signatures or claims.
+- **Client addresses** come from `CF-Connecting-IP` for Cloudflare requests and `Fly-Client-IP`
+  for direct traffic.
+
+### Configuration and secrets
+
+- Use ASCII DNS names or punycode. Keep credentials, query strings and fragments out of URLs.
+- Vaultwarden settings in `/data/config.json` take precedence over environment variables. Startup
+  warns about `admin_token`, `signups_allowed` and `smtp_*` overrides. Remove conflicting keys and
+  restart to apply Fly secrets. The [signup workflow](.github/workflows/manual_signup.yml) stops if
+  it cannot confirm the environment controls registration.
+- Keep a copy of `RESTIC_PASSWORD` offline, separate from the repository. For rotation, use `restic key add`
+  and verify that the new key opens the repository before updating the Fly secret.
+
+### Files and logs
+
+The [entrypoint](scripts/container/entrypoint.sh) starts as root to prepare the volume and mail
+configuration. Directories under `/data` use `0700` and regular files use `0600`. Services run as
+`vaultwarden`. Snapshots can include `config.json` and private keys. Limit access to restored files.
+
+Caddy removes selected credential and forwarding headers, the referrer and query values from access
+logs. Paths and other metadata can remain. Restrict access to logs and to any mailbox that receives
+[maintenance alerts](README.md#troubleshooting).
