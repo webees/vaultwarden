@@ -269,6 +269,13 @@ before commenting or closing.
 Match GitHub Actions to `deps/upstream` and Dependabot to `dependabot/github_actions/`.
 The [repository tests](../tests/test_repository_contracts.py) cover mixed identities, forks and malformed pages.
 
+In `b9b972d`, the updater pushed before checking PR ownership. Require one open, non-draft Actions PR
+from the same repository and branch to `main` at the expected revision. Recheck the PR number and new
+revision before editing.
+
+Create a PR only when both branch and PR are absent. If a push succeeds but creation fails, inspect
+the branch history and any closed PR before retrying. The updater leaves an unclaimed branch untouched.
+
 For a missing job, filter Actions by `schedule` on `main`. Check the run title and job together.
 A manual recovery can restore service, but only a scheduled run proves the schedule fired.
 
