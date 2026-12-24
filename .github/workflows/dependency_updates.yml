@@ -359,13 +359,22 @@ jobs:
 
       - name: Validate the Action pin update
         env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          files="$(timeout 90 gh api --paginate --slurp \
-            "repos/${REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100")"
+          pr="repos/${REPOSITORY}/pulls/${PR_NUMBER}"
+          files="$(timeout 90 gh api --paginate --slurp "$pr/files?per_page=100")"
+          EXPECTED_FILES="$(timeout 30 gh api "$pr" |
+            jq -se --arg base "$BASE_SHA" --arg head "$HEAD_SHA" '
+              select(length == 1) | .[0] |
+              select(.state == "open" and .draft == false and .base.ref == "main" and
+                .base.sha == $base and .head.sha == $head and .user.login == "dependabot[bot]") |
+              .changed_files | select(type == "number" and . > 0 and floor == .)')"
+          export EXPECTED_FILES
           printf '%s' "$files" | python3 scripts/ci/validate_action_pin_update.py
 
       - name: Arm auto-merge for the Dependabot PR
