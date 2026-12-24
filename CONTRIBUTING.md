@@ -1,7 +1,7 @@
 # Contributing
 
-Report suspected vulnerabilities [privately](SECURITY.md#reporting). For other changes in behavior,
-open an issue with expected and actual results. Use a `codex/` branch. Write commits and PRs in English.
+Report suspected vulnerabilities [privately](SECURITY.md#reporting). For other behavior changes,
+open an issue with the expected and actual results. Use a `codex/` branch and write commits and PRs in English.
 
 ## Before Changing Code
 
@@ -16,16 +16,17 @@ scripts into the image. [.dockerignore](.dockerignore) excludes CI scripts, docu
 
 ## Required Checks
 
-Use Bash from the repository root. For a shallow clone, run `git fetch --unshallow` first. The
-history check needs all commits and stops if its input exceeds 32 MiB. Investigate unexpected growth.
+Run both suites from the repository root in Bash. If you cloned with limited history, run
+`git fetch --unshallow` first. Investigate if the history check exceeds its 32 MiB input limit.
 
 ### Scripts and unit tests
 
-Use Python 3.11 or later to match CI's TOML check. Install Git, OpenSSL, jq, ShellCheck and GNU
-`timeout` (or `gtimeout` on macOS).
+Install Python 3.11 or later, Git, OpenSSL, jq, actionlint, ShellCheck and GNU `timeout`
+(`gtimeout` on macOS).
 
 ```bash
-shellcheck scripts/ci/*.sh scripts/container/*.sh scripts/container/entrypoint/*.sh &&
+actionlint -no-color &&
+  shellcheck scripts/ci/*.sh scripts/container/*.sh scripts/container/entrypoint/*.sh &&
   PYTHONPYCACHEPREFIX=/tmp/vaultwarden-pycache python3 -m py_compile scripts/ci/*.py tests/*.py &&
   TMPDIR=/tmp python3 -IB -m unittest discover -s tests -p 'test_*.py'
 ```
@@ -51,8 +52,8 @@ reference run. Pass `--baseline` with that path to the candidate. Compare median
 - Check commands, defaults, paths and permissions against the implementation. Record recurring
   failures with a test that catches the old behavior.
 - Exclude credentials, deployment identifiers, private logs, generated files and unrelated changes.
-- Address review feedback with follow-up commits. Wait for [Validate](.github/workflows/validate.yml)
-  on the current head. It also checks workflow syntax and both SMTP configuration paths.
+- Address feedback in follow-up commits. Wait for [Validate](.github/workflows/validate.yml) on the latest PR commit.
+  PR runs also build the image, run smoke tests and check startup with and without SMTP.
 
 ## Automated updates
 

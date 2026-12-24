@@ -23,24 +23,27 @@ Older images and deployment forks are outside its scope.
 ### Request boundary
 
 Fly terminates HTTPS. [Caddy](config/Caddyfile) forwards `/alive` before checking the host so Fly
-can probe the service. Other requests require a host listed in `CADDY_DOMAINS`.
+can probe the service. A successful probe says nothing about host configuration or backups.
+All other requests require a host listed in `CADDY_DOMAINS`.
 
 **Protect `/admin` and `/admin/*` with Cloudflare Access.** Allow only administrators and keep
 a strong, independent Vaultwarden `ADMIN_TOKEN`.
 
-- **Cloudflare Access** authenticates the user and enforces the policy.
-- **Caddy** requires a source in the [Cloudflare ranges](config/cloudflare_ips.caddy) and the
-  `Cf-Access-Jwt-Assertion` header on admin routes. It does not verify JWT signatures or claims.
-- **Client addresses** come from `CF-Connecting-IP` for Cloudflare requests and `Fly-Client-IP`
-  for direct traffic.
+| Layer | What it checks on admin routes |
+| --- | --- |
+| Cloudflare Access | Authenticates the user and enforces your access policy. |
+| Caddy | Requires a source in the [Cloudflare ranges](config/cloudflare_ips.caddy) and a `Cf-Access-Jwt-Assertion` header. It does not verify JWT signatures or claims. |
+| Vaultwarden | Checks the admin token when you sign in. |
+
+For client addresses, Caddy uses `CF-Connecting-IP` on Cloudflare requests and `Fly-Client-IP` on direct traffic.
 
 ### Configuration and secrets
 
 - Use ASCII DNS names or punycode. Keep credentials, query strings and fragments out of URLs.
-- Vaultwarden settings in `/data/config.json` take precedence over environment variables. Startup
-  warns about `admin_token`, `signups_allowed` and `smtp_*` overrides. Remove conflicting keys and
-  restart to apply Fly secrets. The [signup workflow](.github/workflows/manual_signup.yml) stops if
-  it cannot confirm the environment controls registration.
+- Vaultwarden reads `/data/config.json` overrides before using Fly secrets. Check startup warnings for
+  `admin_token`, `signups_allowed` and `smtp_*`. Remove conflicting keys and restart to apply the secrets.
+- The [signup workflow](.github/workflows/manual_signup.yml) stops if it cannot confirm that the
+  environment controls registration.
 - Keep a copy of `RESTIC_PASSWORD` offline, separate from the repository. For rotation, use `restic key add`
   and verify that the new key opens the repository before updating the Fly secret.
 
