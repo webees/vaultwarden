@@ -68,15 +68,6 @@ def unbounded_gh_commands(workflow: str) -> list[str]:
     ]
 
 
-def dependency_watchdog_errors(workflow: str) -> list[str]:
-    required = (
-        "&& 'Nightly cleanup'", "    - cron: '55 */2 * * *'", "    - cron: '17 3 * * *'",
-        "    if: github.event_name != 'schedule' || github.event.schedule == '17 3 * * *'",
-        "scripts/ci/automation_health.py", "build_and_deploy.yml rebuild_check 691200", "dependency_updates.yml check 64800",
-    )
-    return [value for value in required if value not in workflow]
-
-
 def script_boundary_errors(dockerfile: str, dockerignore: str) -> list[str]:
     sources = set(re.findall(r"scripts/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", dockerfile))
     errors = ["Dockerfile copies CI-only scripts into the image"] if any(path.startswith("scripts/ci/") for path in sources) else []
@@ -459,19 +450,21 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertIn("group: ghcr-registry", publish)
         self.assertIn("group: fly-deploy", deploy)
         self.assertNotIn("group: ghcr-registry", deploy)
-        self.assertIn("needs: registry_window", CLEANUP)
-        for expected in ("actions: write", 'gh workflow run "$workflow"',
-                         "Remove stale Actions artifacts and build caches", "gh api --method DELETE"):
-            self.assertIn(expected, CLEANUP)
         preamble, jobs = CLEANUP.split("\njobs:\n", 1)
         nightly, watchdog = jobs.split("\n  dependency_watchdog:\n", 1)
         self.assertNotRegex(preamble, r"(?m)^concurrency:")
         self.assertIn("      group: ghcr-registry", nightly)
         self.assertIn("      group: dependency-watchdog", watchdog)
-        self.assertEqual(dependency_watchdog_errors(CLEANUP), [])
-        for value in ("Nightly cleanup", "55 */2", "17 3", "if: github.event_name != 'schedule'",
-                      "automation_health.py", "rebuild_check 691200", "check 64800"):
-            self.assertTrue(dependency_watchdog_errors(CLEANUP.replace(value, "")), value)
+        required = ("needs: registry_window", "actions: write", 'gh workflow run "$workflow"',
+                    "Remove stale Actions artifacts and build caches", "gh api --method DELETE",
+                    "&& 'Nightly cleanup'", "    - cron: '55 */2 * * *'", "    - cron: '17 3 * * *'",
+                    "    if: github.event_name != 'schedule' || github.event.schedule == '17 3 * * *'",
+                    "scripts/ci/automation_health.py", "build_and_deploy.yml rebuild_check 691200", "dependency_updates.yml check 64800")
+        def missing(workflow):
+            return [rule for rule in required if rule not in workflow]
+        self.assertEqual(missing(CLEANUP), [])
+        for rule in required:
+            self.assertIn(rule, missing(CLEANUP.replace(rule, "")))
         self.assertLess(publish.index("id: guard"), publish.index("Promote the verified image"))
         self.assertIn("if: steps.guard.outputs.promote == 'true'", publish)
         self.assertIn("promote: ${{ steps.guard.outputs.promote }}", publish)
@@ -625,22 +618,29 @@ class RepositoryHygieneTest(unittest.TestCase):
 
     def test_scheduled_automation_closes_stale_bots(self) -> None:
         cleanup = workflow_step_script(UPDATES, "Close stale automated pull requests")
-        with tempfile.TemporaryDirectory() as temporary:
-            root, binary = Path(temporary), Path(temporary) / "bin"; binary.mkdir()
-            fixture, actions = root / "pulls.json", root / "actions"
-            rows = ((101, "dependabot[bot]", "dependabot/actions", "2020-01-01T00:00:00Z"), (102, "github-actions[bot]", "deps/upstream", "2020-01-01T00:00:00Z"), (103, "github-actions[bot]", "release/notes", "2020-01-01T00:00:00Z"), (104, "human", "dependabot/human", "2020-01-01T00:00:00Z"), (105, "dependabot[bot]", "dependabot/fresh", "2999-01-01T00:00:00Z"))
-            fixture.write_text(json.dumps([[{"number": n, "user": {"login": user}, "head": {"ref": ref}, "updated_at": updated} for n, user, ref, updated in rows]]), encoding="utf-8")
-            write_executable(binary / "timeout", '#!/bin/sh\nshift\nexec "$@"\n')
-            write_executable(binary / "gh", '#!/bin/sh\ncase "$1 $2" in "api --paginate") cat "$PR_FIXTURE" ;; "pr comment"|"pr close") printf "%s\\n" "$*" >> "$PR_ACTIONS" ;; *) exit 2 ;; esac\n')
-            env = os.environ | {"PATH": f"{binary}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "owner/repository", "PR_FIXTURE": str(fixture), "PR_ACTIONS": str(actions), "MAX_AGE_SECONDS": "2592000"}
-            result = run("/bin/bash", "-c", cleanup, cwd=ROOT, env=env)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            cleanup_log = actions.read_text(encoding="utf-8")
-            self.assertIn("comment 101", cleanup_log); self.assertIn("close 102", cleanup_log)
-            self.assertNotRegex(cleanup_log, r"\b(?:comment|close) 10[345]\b")
-            actions.unlink(); weaken = cleanup.replace('| select((.head.ref | startswith("dependabot/")) or .head.ref == "deps/upstream")', "", 1)
-            self.assertEqual(run("/bin/bash", "-c", weaken, cwd=ROOT, env=env).returncode, 0)
-            self.assertIn("close 103", actions.read_text(encoding="utf-8"))
+        repo, bot, actions = "owner/repository", "dependabot[bot]", "dependabot/github_actions/update"
+        def pr(number, author="github-actions[bot]", ref="deps/upstream", source=repo, **fields):
+            head = dict(ref=ref, repo=dict(full_name=source))
+            return dict(number=number, user=dict(login=author), head=head, base=dict(ref="main"),
+                        state="open", draft=False, updated_at="2020-01-01T00:00:00Z") | fields
+
+        def probe(pages, script=cleanup):
+            stub = '''timeout() { shift; "$@"; }
+gh() { case "$1" in api) echo "$PAGES" ;; pr) echo "$2 $3" >&2 ;; *) exit 99 ;; esac; }
+'''
+            env = dict(PATH=os.environ["PATH"], GITHUB_REPOSITORY=repo, MAX_AGE_SECONDS="2592000", PAGES=json.dumps(pages))
+            result = run("bash", "-c", stub + script, env=env)
+            return result.returncode, re.findall(r"^(?:close|comment) .*", result.stderr, re.M)
+
+        pages = [[pr(1), pr(3, ref=actions), pr(4, bot), pr(5, "human", actions), pr(6, source="fork/repository")],
+                 [pr(2, bot, actions), pr(7, draft=True), pr(8, base=dict(ref="dev")), pr(9, ref="release/notes"),
+                  pr(10, bot, "dependabot/npm/update"), pr(11, updated_at="2999-01-01T00:00:00Z"), pr(12, state="closed")]]
+        self.assertEqual(probe(pages), (0, ["comment 1", "close 1", "comment 2", "close 2"]))
+        self.assertEqual(probe([[]]), (0, []))
+        for bad in (None, [pr(1)], [pr("2")], [pr(2, updated_at="2020-02-30T00:00:00Z")]):
+            code, writes = probe([[pr(1)], bad])
+            self.assertTrue(code and not writes, (bad, writes))
+        self.assertIn("close 9", probe(pages, cleanup.replace('.head.ref == "deps/upstream"', 'true'))[1])
 
     def test_latest_is_promoted_only_after_runtime_verification(self) -> None:
         self.assertNotIn("type=raw,value=latest", BUILD)
