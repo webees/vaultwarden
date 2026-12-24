@@ -1,14 +1,14 @@
 # Vaultwarden on Fly.io
 
-Run Vaultwarden on one Fly Machine with Caddy and hourly encrypted Restic backups.
-Fly terminates HTTPS. A persistent volume holds `/data`. Losing the Machine or volume interrupts service.
+One Fly Machine runs Vaultwarden behind Caddy. Fly terminates HTTPS. Restic backs up `/data` hourly.
+Encrypted off-volume backups support recovery, but a Machine or volume failure interrupts service.
 
-[Setup](#setup) | [Backups](#check-a-backup) | [Recovery](#in-place-recovery) | [Troubleshooting](#troubleshooting) | [Contributing](CONTRIBUTING.md)
+[Setup](#setup) | [Check a backup](#check-a-backup) | [Restore](#restore-drill) | [Troubleshoot](#troubleshooting) | [Security](SECURITY.md) | [Contribute](CONTRIBUTING.md)
 
 ## Setup
 
-Enable Actions in your fork. Sign in to the Fly CLI and run these examples from the repository root
-in one Bash session. Increase the 1 GB [volume](fly.toml) if needed for live data, a SQLite copy and a staged restore.
+Enable Actions in your fork. Sign in with the Fly CLI. Use one Bash session at the repository root.
+Size the [volume](fly.toml) for live data, a SQLite copy and a staged restore. The example uses 1 GB.
 
 ```bash
 read -r -p 'Fly app name: ' FLY_APP &&
@@ -31,22 +31,20 @@ Keep `SIGNUPS_ALLOWED=false` to disable signups. [Protect the admin page](SECURI
 
 ## Deploy
 
-- **Fly** stores the runtime settings. Run `fly secrets import --app "$FLY_APP" < .env`.
-- **GitHub Actions** needs two secrets. Set `FLY_APP` to the app name and `FLY_API_TOKEN` to an app-scoped deploy token.
+1. Import runtime secrets into Fly with `fly secrets import --app "$FLY_APP" < .env`.
+2. Set the Actions secrets `FLY_APP` (app name) and `FLY_API_TOKEN` (app-scoped deploy token) in your fork.
+3. Run [Build and Deploy](.github/workflows/build_and_deploy.yml) on `main`. It checks amd64 and arm64,
+   smoke-tests amd64, promotes `latest` and verifies the release, health and deployed amd64 digest.
+4. Set `HOST` to your DNS name. Run `fly certs add "$HOST" --app "$FLY_APP"` and follow Fly's DNS instructions.
+5. Run `fly checks list --app "$FLY_APP"` for `/alive`. Separately, open the site and [check backups](#check-a-backup).
 
-1. Run [Build and Deploy](.github/workflows/build_and_deploy.yml) on `main`. It checks amd64 and arm64,
-   smoke-tests amd64, promotes `latest` and verifies the Fly release, health and exact amd64 digest.
-2. Set `HOST` to your DNS name. Run `fly certs add "$HOST" --app "$FLY_APP"` and follow Fly's DNS steps.
-3. Check `/alive` with `fly checks list --app "$FLY_APP"`. Open the site and [check backups](#check-a-backup).
-
-To open registration, run [Manual Signup](.github/workflows/manual_signup.yml) on `main` with
-`enabled`. **Run it again with `disabled` to close registration.** There is no timer.
+[Manual Signup](.github/workflows/manual_signup.yml) on `main` opens registration with `enabled`.
+**Run it again with `disabled` to close registration.** There is no timer.
 
 ### Image rollback
 
-Choose a successful release compatible with the database and `fly.toml`. Rollback leaves data and
-migrations in place. Even failed builds can leave a timestamp tag. [Cleanup](.github/workflows/ghcr_cleanup.yml)
-expires these `YYYYMMDDHHmm` tags (Shanghai time) after 30 days.
+**Rollback preserves migrations.** Choose a verified release compatible with the database and `fly.toml`.
+[Cleanup](.github/workflows/ghcr_cleanup.yml) expires `YYYYMMDDHHmm` tags (Shanghai time) after 30 days.
 
 ```bash
 fly releases --image --app "$FLY_APP" &&
@@ -57,9 +55,7 @@ fly releases --image --app "$FLY_APP" &&
 
 ## Backup and restore
 
-[Supercronic](config/crontab) runs these jobs automatically. All times use the default container time zone.
-
-| When (Asia/Shanghai) | Command | What it checks or changes |
+| [Supercronic schedule](config/crontab) (Asia/Shanghai) | Command | What it checks or changes |
 | --- | --- | --- |
 | Hourly at :17 | `/restic.sh backup` | Copies SQLite, creates a snapshot, checks the repository and prunes old snapshots. |
 | Hourly at :35 | `/restic.sh check-disk` | Alerts when `/data` reaches the usage threshold. |
@@ -69,28 +65,31 @@ fly releases --image --app "$FLY_APP" &&
 
 ### Check a backup
 
-1. From your computer, run `fly ssh console --app "$FLY_APP"`. Run the remaining checks on the Machine.
-2. Run `cat /data/backup-status.txt`. Look for `state=ok` and a recent `last_success` (Unix seconds).
-3. Check **backup age** with `/restic.sh check-freshness`. Startup grace or a recent success can mask a missed run.
-4. List **snapshots** with `/restic.sh snapshots`. A failed prune can leave a valid snapshot. Read the log before retrying.
+Connect with `fly ssh console --app "$FLY_APP"`. Run these commands **on the Machine**.
 
-- **Contents** include the checked SQLite copy (`backup.bak`), keys, attachments, sends and any `config.json`.
-- **Exclusions** cover live SQLite files and sidecars, icon cache, logs, status and restore staging.
-- **Retention** keeps 24 hourly, 7 daily, 4 weekly, 3 monthly and 3 yearly snapshots.
-- **Success** requires the repository check, pruning and log cleanup to finish.
+| Question | Command | What to look for |
+| --- | --- | --- |
+| Did the last backup succeed? | `cat /data/backup-status.txt` | `state=ok` includes checks, prune and log cleanup. Read `last_success` as Unix seconds. |
+| Is the backup recent? | `/restic.sh check-freshness` | A recent success can mask a later failure. New instances get a startup grace period. |
+| Which snapshots exist? | `/restic.sh snapshots` | Note the ID and time. Prune can fail after a snapshot is saved. |
+
+Restic saves `backup.bak` (checked SQLite copy), keys, attachments, sends and any `config.json`.
+It skips live SQLite files and sidecars, icon cache, logs, status and restore staging.
+Restic keeps 24 hourly, 7 daily, 4 weekly, 3 monthly and 3 yearly snapshots.
 
 ### Restore drill
 
-`/restic.sh restore-test` checks the key and database and boots the latest snapshot in isolation.
-Reserve the snapshot size plus 20% and 64 MiB in `/tmp` for drills or `/data` for recovery.
+Run `/restic.sh restore-test` on the Machine. It checks the key and database, then boots an isolated vault.
+It defaults to the latest snapshot. Append a unique ID (8 to 64 hex digits) to test another snapshot.
+Allow the snapshot size plus 20% and 64 MiB in `/tmp` for a drill or `/data` for in-place recovery.
 
 ### In-place recovery
 
 > [!WARNING]
-> Startup replaces matching files and directories, including the database. Later writes can be lost.
+> The next restart applies staged files, including the database. You can lose writes made after the snapshot.
 > Preserve the current data first. Use one Machine and the same explicit snapshot ID for both steps.
 
-Leave SSH. Select the same Machine and snapshot in Bash. Pause writes before confirming the restart.
+Exit SSH. Run this block **on your computer**. Pause writes after the drill, before typing `RESTORE`.
 
 ```bash
 fly status --app "${FLY_APP:?Set FLY_APP}" &&
@@ -105,8 +104,8 @@ fly status --app "${FLY_APP:?Set FLY_APP}" &&
   fly machine restart "$MACHINE_ID" --app "$FLY_APP"
 ```
 
-Verify health and vault contents before resuming writes. If startup fails, check `fly logs --app "$FLY_APP"`.
-Keep `restore-pending` and `restore-staging` intact for rollback. Pending restores block backups.
+Check health and vault contents before resuming writes. Pending restores block backups.
+If startup fails, preserve `restore-pending` and `restore-staging`. Check `fly logs --app "$FLY_APP"`.
 
 ## Troubleshooting
 
@@ -115,7 +114,8 @@ Keep `restore-pending` and `restore-staging` intact for rollback. Pending restor
 | `/alive` works but the vault returns 403 | Check `CADDY_DOMAINS`. For `/admin`, check [Access](SECURITY.md#request-boundary). |
 | A changed secret has no effect | Check for [configuration overrides](SECURITY.md#configuration-and-secrets) in `/data/config.json`. |
 | Exit code 3 from `/restic.sh` | Another task holds the lock. Wait for it to finish. Never force an unlock. |
-| Backup status is failed or stale | Inspect the latest file in `RESTIC_LOG_DIR` and run `/restic.sh check-disk`. |
+| Backup status is failed or stale | Read `message` and find the log for that run in `RESTIC_LOG_DIR`. Then run `/restic.sh check-disk`. |
+| A scheduled Action is missing | Check the [run title, job and deadline](docs/recurring_issues.md#scheduled-automation-convergence). |
 
 ### Operations and alerts
 
@@ -124,8 +124,8 @@ after successful builds on `main`. Run `verify-production` to check schedules an
 
 - Telegram reports failures. SMTP can email the log if `verify`, `restore-test` or `restore` fails.
 - Set `HEALTHCHECK_URL` for backup and maintenance pings. Alert on missed pings and `/fail` independently of Fly's `/alive` probe.
-- **`/restic.sh notify-test` sends real alerts.** Set both Telegram values, `SMTP_HOST` and `SMTP_TO`.
-  Only the test requires both services to accept delivery. Scheduled jobs can run without either.
+- **`/restic.sh notify-test` sends real alerts.** It requires both Telegram settings, `SMTP_HOST` and `SMTP_TO`.
+  Success means both services accepted the messages. Scheduled jobs can run without either service.
 
 ## Tuning
 
@@ -133,8 +133,8 @@ after successful builds on `main`. Run `verify-production` to check schedules an
 | --- | --- | --- |
 | `BACKUP_MAX_AGE` | 7,200 s | Maximum age of the last successful backup. |
 | `BACKUP_MAX_USAGE_PERCENT` | 85 | Alert at this percentage of volume usage. |
-| `RESTIC_LOG_DIR` | `/data/restic-logs` | Use a dedicated absolute path. Logs expire after seven days. |
-| `RESTIC_LOG_MAX_BYTES`, `RESTIC_LOG_DIR_MAX_BYTES` | 256 KiB, 10 MiB | Set in bytes. The directory must fit one log. |
+| `RESTIC_LOG_DIR` | `/data/restic-logs` | Use a dedicated absolute path. Cleanup removes logs older than seven days. |
+| `RESTIC_LOG_MAX_BYTES`, `RESTIC_LOG_DIR_MAX_BYTES` | 256 KiB, 10 MiB | Use bytes. The directory limit must cover one file. Leave extra disk space for temporary writes. |
 | `RESTIC_QUICK_TIMEOUT` | 60 s | Short probes, SQLite checks and lock waits. |
 | `RESTIC_LONG_TIMEOUT` | 1,800 s | Per backup, check, prune or restore command. |
 | `VERIFY_SUBSET`, `VERIFY_RETRY_LOCK` | `10%`, `10m` | Sample size and lock retry window for `verify`. |
