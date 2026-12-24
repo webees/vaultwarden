@@ -10,7 +10,8 @@ control checks that the test fails when a copy of the implementation is delibera
 | Invalid host or incorrect client address | [Address validation](#one-address-policy), [Cloudflare ranges](#cloudflare-ranges) |
 | A check hangs or passes unexpectedly | [Timeouts](#outbound-network-bounds), [container tests](#runtime-harness-lifecycle), [test discovery](#test-discovery) |
 | Unexpected files or sensitive data | [History](#privacy-and-public-history), [image contents](#script-boundary), [cleanup](#actions-cleanup) |
-| Dependency update stalled | [Releases](#upstream-releases), [Alpine](#published-package-probe), [Dependabot](#dependabot-auto-merge-trust), [event policy](#public-repository-event-policy) |
+| A dependency PR stalls | [PR checks](#scheduled-automation-convergence), [Dependabot](#dependabot-auto-merge-trust), [event policy](#public-repository-event-policy) |
+| An upstream change produces no build | [Releases](#upstream-releases), [Alpine](#published-package-probe), [build triggers](#documentation-only-commits-stay-outside-production-builds) |
 | Repeated jobs, missing alerts or release delays | [Schedules](#scheduled-automation-convergence), [promotion](#image-promotion), [alerts](#alert-delivery) |
 
 ## Target-Mode Prompt
@@ -268,8 +269,17 @@ before commenting or closing.
 Match GitHub Actions to `deps/upstream` and Dependabot to `dependabot/github_actions/`.
 The [repository tests](../tests/test_repository_contracts.py) cover mixed identities, forks and malformed pages.
 
-Only scheduled runs on `main` prove that a schedule fired. A manual recovery can restore service,
-but cannot supply that evidence. Check each target independently.
+For a missing job, filter Actions by `schedule` on `main`. Check the run title and job together.
+A manual recovery can restore service, but only a scheduled run proves the schedule fired.
+
+| Run title | Job to inspect | Maximum age |
+| --- | --- | --- |
+| Dependency Updates | `check` | 18 hours |
+| Dependency watchdog | `dependency_watchdog` | 18 hours |
+| Nightly cleanup | `cleanup` | 48 hours |
+| Build and Deploy | `rebuild_check` | 8 days |
+
+Check each target independently. Interpret [automation_health.py](../scripts/ci/automation_health.py) exit codes as follows.
 
 | Exit | Meaning | Response |
 | --- | --- | --- |

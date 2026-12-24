@@ -1,14 +1,14 @@
 # Vaultwarden on Fly.io
 
-Fly terminates HTTPS. One Machine runs Caddy, Vaultwarden and hourly encrypted Restic backups.
-The persistent volume holds `/data`. A Machine or volume failure interrupts service.
+Run Vaultwarden on one Fly Machine with Caddy and hourly encrypted Restic backups.
+Fly terminates HTTPS. A persistent volume holds `/data`. Losing the Machine or volume interrupts service.
 
 [Setup](#setup) | [Backups](#check-a-backup) | [Recovery](#in-place-recovery) | [Troubleshooting](#troubleshooting) | [Contributing](CONTRIBUTING.md)
 
 ## Setup
 
-Sign in to the Fly CLI. Run the examples in one Bash session from the repository root. The example
-creates a 1 GB volume in the [app region](fly.toml). Allow room for a SQLite copy and a staged restore.
+Enable Actions in your fork. Sign in to the Fly CLI and run these examples from the repository root
+in one Bash session. Increase the 1 GB [volume](fly.toml) if needed for live data, a SQLite copy and a staged restore.
 
 ```bash
 read -r -p 'Fly app name: ' FLY_APP &&
@@ -17,7 +17,7 @@ read -r -p 'Fly app name: ' FLY_APP &&
   (umask 077 && cp -n .env.example .env)
 ```
 
-Edit the private `.env` file. Replace the [examples](.env.example) and remove unused settings.
+Edit your private `.env`. Replace the [examples](.env.example) and remove unused settings, including sample mail credentials.
 
 | Setting | What to supply |
 | --- | --- |
@@ -31,8 +31,8 @@ Keep `SIGNUPS_ALLOWED=false` to disable signups. [Protect the admin page](SECURI
 
 ## Deploy
 
-Import the reviewed settings with `fly secrets import --app "$FLY_APP" < .env`. In GitHub Actions
-secrets, set `FLY_APP` to the same name and `FLY_API_TOKEN` to an app-scoped deploy token.
+- **Fly** stores the runtime settings. Run `fly secrets import --app "$FLY_APP" < .env`.
+- **GitHub Actions** needs two secrets. Set `FLY_APP` to the app name and `FLY_API_TOKEN` to an app-scoped deploy token.
 
 1. Run [Build and Deploy](.github/workflows/build_and_deploy.yml) on `main`. It checks amd64 and arm64,
    smoke-tests amd64, promotes `latest` and verifies the Fly release, health and exact amd64 digest.
@@ -69,12 +69,12 @@ fly releases --image --app "$FLY_APP" &&
 
 ### Check a backup
 
-1. Open `fly ssh console --app "$FLY_APP"`. Run `cat /data/backup-status.txt` inside the Machine.
-2. Look for `state=ok` and a recent `last_success` (Unix seconds). `/restic.sh check-freshness`
-   can still pass during startup or after a failure if a previous backup is recent.
-3. Run `/restic.sh snapshots`. A snapshot can exist even if pruning failed. Read the log before retrying.
+1. From your computer, run `fly ssh console --app "$FLY_APP"`. Run the remaining checks on the Machine.
+2. Run `cat /data/backup-status.txt`. Look for `state=ok` and a recent `last_success` (Unix seconds).
+3. Check **backup age** with `/restic.sh check-freshness`. Startup grace or a recent success can mask a missed run.
+4. List **snapshots** with `/restic.sh snapshots`. A failed prune can leave a valid snapshot. Read the log before retrying.
 
-- **Snapshots** include the checked SQLite copy (`backup.bak`), keys, attachments, sends and any `config.json`.
+- **Contents** include the checked SQLite copy (`backup.bak`), keys, attachments, sends and any `config.json`.
 - **Exclusions** cover live SQLite files and sidecars, icon cache, logs, status and restore staging.
 - **Retention** keeps 24 hourly, 7 daily, 4 weekly, 3 monthly and 3 yearly snapshots.
 - **Success** requires the repository check, pruning and log cleanup to finish.
@@ -123,7 +123,7 @@ Keep `restore-pending` and `restore-staging` intact for rollback. Pending restor
 after successful builds on `main`. Run `verify-production` to check schedules and compare Fly with `latest`.
 
 - Telegram reports failures. SMTP can email the log if `verify`, `restore-test` or `restore` fails.
-- Use `HEALTHCHECK_URL` for backup and maintenance pings. Alert on missed pings and `/fail`.
+- Set `HEALTHCHECK_URL` for backup and maintenance pings. Alert on missed pings and `/fail` independently of Fly's `/alive` probe.
 - **`/restic.sh notify-test` sends real alerts.** Set both Telegram values, `SMTP_HOST` and `SMTP_TO`.
   Only the test requires both services to accept delivery. Scheduled jobs can run without either.
 
