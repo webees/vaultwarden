@@ -118,11 +118,20 @@ case "$OPERATION" in
     ;;
 esac
 
-# Only retry Fly connection setup. A remote command can itself report HTTP errors.
-transient_pattern='^(Error: )?(tunnel unavailable([: ]|$)|Error contacting Fly\.io API.*(timeout|deadline exceeded|connection (reset|refused)|HTTP (502|503|504)))'
-
-log_file="$(mktemp)"
-trap 'rm -f "$log_file"' EXIT
+# More output can mean the task already ran. Exit 75 only for an isolated setup error.
+classify_transport() {
+  LC_ALL=C awk '
+    { print }
+    NF {
+      if (++lines > 1) next
+      msg = tolower($0)
+      sub(/^error: /, "", msg)
+      tunnel = msg ~ /^tunnel unavailable([: ]|$)/
+      api = msg ~ /^error contacting fly[.]io api[: ]/ &&
+            msg ~ /[^[:alnum:]](timeout|deadline exceeded|connection (reset|refused)|http 50[234])([^[:alnum:]]|$)/
+    }
+    END { if (lines == 1 && (tunnel || api)) exit 75 }'
+}
 
 deadline=$((SECONDS + budget_seconds))
 attempt=1
@@ -135,12 +144,12 @@ while (( attempt <= max_attempts )); do
 
   set +e
   "$timeout_cmd" -k 2 "$remaining" flyctl ssh console --app "$FLY_APP" --command "$command" \
-    2>&1 | sed -E -e "$FLY_LOG_REDACT" | tee "$log_file"
+    2>&1 | sed -E -e "$FLY_LOG_REDACT" | classify_transport
   results=("${PIPESTATUS[@]}")
   set -e
 
-  if (( results[1] || results[2] )); then
-    echo "::error::Fly log redaction or capture failed" >&2
+  if (( results[1] || (results[2] != 0 && results[2] != 75) )); then
+    echo "::error::Fly log redaction or classification failed" >&2
     exit 1
   fi
   status=${results[0]}
@@ -151,7 +160,7 @@ while (( attempt <= max_attempts )); do
     echo "::error::Fly operation exceeded its ${budget_seconds}s budget" >&2
     exit "$status"
   fi
-  if (( status != 1 )) || ! grep -Eiq "$transient_pattern" "$log_file"; then
+  if (( status != 1 || results[2] != 75 )); then
     exit "$status"
   fi
   if (( attempt == max_attempts )); then
