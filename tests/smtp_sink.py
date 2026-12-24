@@ -3,6 +3,7 @@
 
 import argparse
 from base64 import b64encode
+from collections import Counter
 from email.parser import HeaderParser
 from email.utils import getaddresses
 from pathlib import Path
@@ -18,7 +19,7 @@ MAX_MESSAGE_LINES = 10_000
 PLAIN_FIXTURE = b64encode(b"\0user\0secret").decode("ascii")
 
 
-def _read_raw_line(reader):
+def _readline(reader):
     raw = reader.readline(MAX_LINE_BYTES + 1)
     if not raw:
         raise EOFError("client closed the connection")
@@ -26,24 +27,19 @@ def _read_raw_line(reader):
         raise ValueError(f"line exceeds {MAX_LINE_BYTES} bytes")
     if not raw.endswith(b"\n"):
         raise EOFError("client sent an incomplete line")
-    return raw
-
-
-def _readline(reader):
-    return _read_raw_line(reader).decode("utf-8", "replace").rstrip("\r\n")
+    return raw.decode("utf-8", "replace").rstrip("\r\n"), len(raw)
 
 
 def read_message(reader):
     lines = []
     total_bytes = 0
     while True:
-        raw = _read_raw_line(reader)
-        line = raw.decode("utf-8", "replace").rstrip("\r\n")
+        line, size = _readline(reader)
         if line == ".":
             return "\n".join(lines)
         if len(lines) >= MAX_MESSAGE_LINES:
             raise ValueError(f"message has too many lines; limit is {MAX_MESSAGE_LINES}")
-        total_bytes += len(raw)
+        total_bytes += size
         if total_bytes > MAX_MESSAGE_BYTES:
             raise ValueError(f"message exceeds {MAX_MESSAGE_BYTES} bytes")
         lines.append(line.removeprefix("."))
@@ -72,10 +68,11 @@ def receive_alert(reader, output, recipients, send):
     message = read_message(reader)
     headers = HeaderParser().parsestr(message)
     subjects = headers.get_all("Subject", [])
-    addresses = getaddresses(headers.get_all("To", []))
+    to = headers.get_all("To", [])
     if (
         headers.defects or len(subjects) != 1 or not subjects[0].strip()
-        or {address for _, address in addresses} != recipients
+        or len(to) != 1 or any(count != 1 for count in recipients.values())
+        or Counter(address for _, address in getaddresses(to)) != recipients
         or not headers.get_payload().strip()
     ):
         send("554 Invalid alert")
@@ -91,9 +88,11 @@ def authenticate(line, reader, send):
     if not match:
         send("530 Authentication required" if line.upper().startswith("MAIL ") else "503 Bad sequence")
         return False
-    if not match[1]:
+    response = match[1]
+    if not response:
         send("334 ")
-    valid = (match[1] or _readline(reader)) == PLAIN_FIXTURE
+        response, _ = _readline(reader)
+    valid = response == PLAIN_FIXTURE
     send("235 Authentication succeeded" if valid else "535 Invalid fixture")
     return valid
 
@@ -105,7 +104,7 @@ def session(conn, reader, output, phase):
     recipients = None  # MAIL opens an envelope. RSET and DATA close it.
     while True:
         try:
-            line = _readline(reader)
+            line, _ = _readline(reader)
         except (EOFError, ConnectionError, TimeoutError):
             if phase == "done":
                 return
@@ -132,21 +131,20 @@ def session(conn, reader, output, phase):
             send("530 Must issue STARTTLS first")
             continue
         if phase == "auth":
-            if authenticate(line, reader, send):
-                phase = "mail"
+            phase = "mail" if authenticate(line, reader, send) else "auth"
+            continue
+        if line.upper() == "DATA" and recipients:
+            phase = "done" if receive_alert(reader, output, recipients, send) else "mail"
+            recipients = None
             continue
         if phase == "mail" and recipients is None and re.fullmatch(r"MAIL FROM:\s*<[^<>\s]*>(?: .*)?", line, re.I):
-            recipients = set()
-            send("250 OK")
+            recipients = Counter()
         elif recipients is not None and (match := re.fullmatch(r"RCPT TO:\s*<([^<>\s]+)>(?: .*)?", line, re.I)):
-            recipients.add(match[1])
-            send("250 OK")
-        elif line.upper() == "DATA" and recipients:
-            if receive_alert(reader, output, recipients, send):
-                phase = "done"
-            recipients = None
+            recipients[match[1]] += 1
         else:
             send("503 Bad sequence")
+            continue
+        send("250 OK")
 
 
 def serve(server, context, output):
