@@ -205,27 +205,29 @@ jobs:
           done < <(git diff --cached --name-only -z)
           git commit -m "chore(deps): update pinned upstream dependencies"
           sha="$(git rev-parse HEAD)"
-          timeout 120 git push --force-with-lease="$ref:$lease" origin "HEAD:$ref"
           find_pr() {
-            timeout 30 gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
-              --state open --json number,headRefOid,isCrossRepository |
-              jq -er --arg sha "$sha" '
-                map(select(.isCrossRepository == false)) | if length == 0 then ""
-                elif length == 1 and .[0].headRefOid == $sha then .[0].number
-                else error("dependency PR head changed") end'
+            local repo="$GITHUB_REPOSITORY"
+            timeout 30 gh api "repos/$repo/pulls?state=open&head=${repo%/*}:$branch&per_page=2" |
+              jq -ser --arg repo "$repo" --arg branch "$branch" --arg sha "$1" '
+                if . == [[]] and $sha == "" then ""
+                elif length == 1 and (.[0] | type == "array" and length == 1) and $sha != "" then
+                  .[0][0] | select(.state == "open" and .draft == false and .base.ref == "main" and
+                    .head.repo.full_name == $repo and .head.ref == $branch and .head.sha == $sha and
+                    .user.login == "github-actions[bot]") | .number |
+                  select(type == "number" and . > 0 and . < 9007199254740992 and floor == .) | floor
+                else error("unexpected dependency PR list") end'
           }
-          number="$(find_pr)"
+          number="$(find_pr "$lease")" || { echo "cannot verify dependency branch ownership" >&2; exit 1; }
+          timeout 120 git push --force-with-lease="$ref:$lease" origin "HEAD:$ref"
           if [ -n "$number" ]; then
-            timeout 60 gh pr edit "$number" --repo "$GITHUB_REPOSITORY" \
-              --title "$title" --body-file "$body_file"
-            echo "updated the existing open PR for ${branch}"
+            current="$(find_pr "$sha")"
+            [[ "$current" == "$number" ]] || { echo "dependency PR changed" >&2; exit 1; }
+            timeout 60 gh pr edit "$number" --repo "$GITHUB_REPOSITORY" --title "$title" --body-file "$body_file"
           else
             timeout 60 gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
-              --title "$title" \
-              --body-file "$body_file"
-            number="$(find_pr)"
+              --title "$title" --body-file "$body_file"
+            number="$(find_pr "$sha")"
           fi
-          [[ "$number" =~ ^[1-9][0-9]*$ ]] || { echo "no open dependency PR" >&2; exit 1; }
           printf 'number=%s\nsha=%s\n' "$number" "$sha" >> "$GITHUB_OUTPUT"
 
       - name: Release the held validate run

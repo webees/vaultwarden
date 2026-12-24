@@ -60,12 +60,8 @@ def tracked_files() -> list[Path]:
 
 
 def unbounded_gh_commands(workflow: str) -> list[str]:
-    return [
-        f"line {number}: {line.strip()}"
-        for number, line in enumerate(workflow.splitlines(), 1)
-        if re.search(r"\bgh\s+(?:api|pr|workflow)\b", line)
-        and not re.search(r"\btimeout\s+[0-9]+\s+gh\s+", line)
-    ]
+    return [f"line {n}: {line.strip()}" for n, line in enumerate(workflow.splitlines(), 1)
+            if re.search(r"\bgh\s+(?:api|pr|workflow)\b", line) and not re.search(r"\btimeout\s+[0-9]+\s+gh\s+", line)]
 
 
 def script_boundary_errors(dockerfile: str, dockerignore: str) -> list[str]:
@@ -390,8 +386,7 @@ class RepositoryHygieneTest(unittest.TestCase):
 
     def test_workflow_gh_calls_are_bounded_and_mutation_is_detected(self) -> None:
         for name, workflow in WORKFLOWS.items():
-            with self.subTest(workflow=name):
-                self.assertEqual(unbounded_gh_commands(workflow), [])
+            self.assertEqual(unbounded_gh_commands(workflow), [], name)
         mutated = next(text for text in WORKFLOWS.values() if "timeout 30 gh api" in text)
         self.assertTrue(unbounded_gh_commands(mutated.replace("timeout 30 gh api", "gh api", 1)))
 
@@ -482,8 +477,7 @@ class RepositoryHygieneTest(unittest.TestCase):
             result = run("bash", "-c", stub + audit)
             self.assertEqual(result.stdout.splitlines(), ["dependency_watchdog", "cleanup"])
             self.assertEqual(result.returncode, int(bool(first or second)))
-        self.assertNotIn("--workflow dependency_updates.yml", audit)
-        self.assertNotIn("--workflow build_and_deploy.yml", audit)
+        self.assertNotRegex(audit, r"--workflow (?:dependency_updates|build_and_deploy)\.yml")
 
     def test_build_order_requires_complete_evidence(self) -> None:
         guard = workflow_step_script(BUILD, "Check whether a newer build has taken over")
@@ -541,19 +535,16 @@ class RepositoryHygieneTest(unittest.TestCase):
         failed = {**passed, "conclusion": "FAILURE"}
         opened = {"state": "OPEN", "headRefOid": head, "baseRefName": "main"}
         merged = {**opened, "state": "MERGED", "mergeCommit": {"oid": commit}, "statusCheckRollup": [passed]}
-        stub = r'''
-        unset SECONDS; SECONDS=0
+        stub = r'''unset SECONDS; SECONDS=0
         sleep() { echo waited >&2; (( SECONDS += $1 )); if (( SECONDS >= READY )); then PR="$MERGED"; fi; }
-        timeout() {
-          case "$*" in
+        timeout() { case "$*" in
             *"gh pr view "*) echo "$PR" ;;
             *"/approve") echo "approved ${!#}" >&2 ;;
             *"/actions/"*) if (( SECONDS < READY )); then echo '{"total_count":0,"workflow_runs":[]}'; else echo "$RUNS"; fi ;;
             *"/git/ref/heads/main"*) echo "$TIP" ;;
             *"gh workflow run "*) echo dispatched >&2 ;;
             *) exit 99 ;;
-          esac
-        }
+        esac; }
         '''
         def probe(pr=merged, runs=(), tip=commit, script=merge, ready=0):
             page = runs if isinstance(runs, (str, dict)) else dict(total_count=len(runs or ()), workflow_runs=runs)
@@ -616,21 +607,28 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout.count("its own workflow reports the root cause"), 2)
 
-    def test_scheduled_automation_closes_stale_bots(self) -> None:
+    def test_automation_writes_only_verified_dependency_prs(self) -> None:
         cleanup = workflow_step_script(UPDATES, "Close stale automated pull requests")
         repo, bot, actions = "owner/repository", "dependabot[bot]", "dependabot/github_actions/update"
         def pr(number, author="github-actions[bot]", ref="deps/upstream", source=repo, **fields):
-            head = dict(ref=ref, repo=dict(full_name=source))
+            head = dict(ref=ref, repo=dict(full_name=source), sha="a" * 40)
             return dict(number=number, user=dict(login=author), head=head, base=dict(ref="main"),
                         state="open", draft=False, updated_at="2020-01-01T00:00:00Z") | fields
 
-        def probe(pages, script=cleanup):
-            stub = '''timeout() { shift; "$@"; }
-gh() { case "$1" in api) echo "$PAGES" ;; pr) echo "$2 $3" >&2 ;; *) exit 99 ;; esac; }
+        def probe(pages, script=cleanup, lease="a" * 40, after=None):
+            stub = '''set -euo pipefail
+branch=deps/upstream ref=refs/heads/deps/upstream title=test body_file=unused
+timeout() { case "$2 $3 $4" in
+    "git push "*) echo push >&2; [[ -z $lease ]] || PAGES=$AFTER ;;
+    "gh pr create") echo create >&2; PAGES=$AFTER ;;
+    "gh pr "*) echo "$4 $5" >&2 ;;
+    "gh api "*) printf '%s' "$PAGES" ;;
+    *) exit 99 ;; esac; }
 '''
-            env = dict(PATH=os.environ["PATH"], GITHUB_REPOSITORY=repo, MAX_AGE_SECONDS="2592000", PAGES=json.dumps(pages))
+            env = dict(PATH=os.environ["PATH"], GITHUB_REPOSITORY=repo, MAX_AGE_SECONDS="2592000", lease=lease,
+                       PAGES=pages if isinstance(pages, str) else json.dumps(pages), AFTER=json.dumps(after), sha="b" * 40)
             result = run("bash", "-c", stub + script, env=env)
-            return result.returncode, re.findall(r"^(?:close|comment) .*", result.stderr, re.M)
+            return result.returncode, re.findall(r"^(?:push|create|(?:close|comment|edit) .*)$", result.stderr, re.M)
 
         pages = [[pr(1), pr(3, ref=actions), pr(4, bot), pr(5, "human", actions), pr(6, source="fork/repository")],
                  [pr(2, bot, actions), pr(7, draft=True), pr(8, base=dict(ref="dev")), pr(9, ref="release/notes"),
@@ -641,6 +639,18 @@ gh() { case "$1" in api) echo "$PAGES" ;; pr) echo "$2 $3" >&2 ;; *) exit 99 ;; 
             code, writes = probe([[pr(1)], bad])
             self.assertTrue(code and not writes, (bad, writes))
         self.assertIn("close 9", probe(pages, cleanup.replace('.head.ref == "deps/upstream"', 'true'))[1])
+        step = workflow_step_script(UPDATES, "Open the dependency PR")
+        script = step.split('sha="$(git rev-parse HEAD)"', 1)[1].split("printf 'number=", 1)[0]
+        updated = pr(1, head=dict(pr(1)["head"], sha="b" * 40))
+        self.assertEqual(probe([pr(1.0)], script, after=[updated]), (0, ["push", "edit 1"]))
+        self.assertEqual(probe([], script, "", [updated]), (0, ["push", "create"]))
+        invalid = [p for page in pages for p in page if p["number"] not in (1, 11)]
+        for bad in ("", "[] []", {}, [], [pr(1)] * 2, [pr("1")], [pr(0)], [pr(1.5)], [updated], *([p] for p in invalid)):
+            code, writes = probe(bad, script)
+            self.assertTrue(code and not writes, (bad, writes))
+        for changed in ([], [pr(1)], [dict(updated, number=2)]):
+            code, writes = probe([pr(1)], script, after=changed)
+            self.assertTrue(code and writes == ["push"], (changed, writes))
 
     def test_latest_is_promoted_only_after_runtime_verification(self) -> None:
         self.assertNotIn("type=raw,value=latest", BUILD)
@@ -746,19 +756,15 @@ gh() { case "$1" in api) echo "$PAGES" ;; pr) echo "$2 $3" >&2 ;; *) exit 99 ;; 
         self.assertIn("does not exclude", "; ".join(script_boundary_errors(dockerfile, dockerignore.replace("scripts/ci\n", "", 1))))
 
     def test_scripts_wrap_network_calls_and_avoid_nonportable_find(self) -> None:
-        scripts = list((ROOT / "scripts").rglob("*.sh"))
-        contents = {path: path.read_text(encoding="utf-8") for path in scripts}
-        self.assertFalse(any("-printf" in body for body in contents.values()))
-        calls = bounded = 0
-        for body in contents.values():
-            lines = body.splitlines()
-            for index, line in enumerate(lines):
-                if not line.lstrip().startswith("curl "):
-                    continue
-                calls += 1
-                block = "\n".join(lines[index:index + 5])
-                bounded += any(flag in block for flag in ("--max-time", " -m "))
-        self.assertGreater(calls, 0); self.assertEqual(calls, bounded)
+        calls = 0
+        for path in (ROOT / "scripts").rglob("*.sh"):
+            lines = path.read_text(encoding="utf-8").splitlines()
+            for i, line in enumerate(lines):
+                self.assertNotIn("-printf", line, path)
+                if line.lstrip().startswith("curl "):
+                    calls += 1
+                    self.assertRegex("\n".join(lines[i:i + 5]), r"--max-time| -m ", path)
+        self.assertGreater(calls, 0)
         deps = (ROOT / "scripts/ci/dependencies.sh").read_text(encoding="utf-8")
         for expected in ('bounded GH_TIMEOUT "$GH_TIMEOUT" 2 gh api', 'bounded DOCKER_TIMEOUT "$DOCKER_TIMEOUT" 5 docker', 'rows="$(docker_bounded run --rm'):
             self.assertIn(expected, deps)
@@ -766,14 +772,11 @@ gh() { case "$1" in api) echo "$PAGES" ;; pr) echo "$2 $3" >&2 ;; *) exit 99 ;; 
 
     def test_recurring_regressions_stay_documented(self) -> None:
         restic = (ROOT / "scripts/container/restic.sh").read_text(encoding="utf-8")
-        start = restic.index("log() {")
-        block = restic[start:restic.index("\n}\n", start) + 3]
-        post_trim_guard = (
-            "    if ! trim_logs; then\n"
-            '        CURRENT_STEP="Log directory limits cannot be enforced after backup"; echo "Error: cannot enforce log limits after backup" >&2\n'
-            "        exit 2\n"
-            "    fi"
-        )
+        block, _ = restic[restic.index("log() {"):].split("\n}\n", 1)
+        post_trim_guard = '''    if ! trim_logs; then
+        CURRENT_STEP="Log directory limits cannot be enforced after backup"; echo "Error: cannot enforce log limits after backup" >&2
+        exit 2
+    fi'''
 
         self.assertIn('tail -c "$MAX_LOG_BYTES"', block)
         self.assertIn("write_log_entry", block)
@@ -816,11 +819,8 @@ gh() { case "$1" in api) echo "$PAGES" ;; pr) echo "$2 $3" >&2 ;; *) exit 99 ;; 
     def test_quality_budgets_do_not_regress(self) -> None:
         budgets = {"README.md": 150, ".env.example": 48, "scripts/container/restic.sh": 520, "scripts/ci/automation_health.py": 190, "scripts/ci/cloudflare_ranges.py": 200, "scripts/ci/validate_action_pin_update.py": 140}
         for path, limit in budgets.items():
-            with self.subTest(path=path):
-                lines = len((ROOT / path).read_text(encoding="utf-8").splitlines())
-                self.assertLessEqual(lines, limit, f"{path} grew to {lines} lines")
-        test_files = [path for path in (ROOT / "tests").iterdir() if path.is_file()]
-        test_lines = sum(len(path.read_text(encoding="utf-8").splitlines()) for path in test_files)
+            self.assertLessEqual(len((ROOT / path).read_text(encoding="utf-8").splitlines()), limit, path)
+        test_lines = sum(len(p.read_text(encoding="utf-8").splitlines()) for p in (ROOT / "tests").iterdir() if p.is_file())
         self.assertLessEqual(test_lines, 5140, f"tests grew to {test_lines} lines")
         for removed in ("selftest.sh", "image_selftest.sh", "lib.sh"): self.assertFalse((ROOT / "tests" / removed).exists())
 
