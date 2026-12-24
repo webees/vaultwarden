@@ -537,7 +537,7 @@ jobs:
           }
           workflow_name="$(html_escape "$WORKFLOW")"
           event_name="$(html_escape "$EVENT")"
-          message="$(printf '<b>工作流失败</b>\n%s\n\n<b>任务状态</b>\n<code>build</code>: %s\n<code>check</code>: %s\n<code>dependabot_automerge</code>: %s\n<code>fly_operation</code>: %s\n<code>production_audit</code>: %s\n\n<b>提交</b>: <code>%s</code>\n<b>事件</b>: <code>%s</code>\n\n<a href="%s">查看 Actions 运行详情</a>' \
+          message="$(printf '<b>Workflow failed</b>\n%s\n\n<b>Job status</b>\n<code>build</code>: %s\n<code>check</code>: %s\n<code>dependabot_automerge</code>: %s\n<code>fly_operation</code>: %s\n<code>production_audit</code>: %s\n\n<b>Commit</b>: <code>%s</code>\n<b>Event</b>: <code>%s</code>\n\n<a href="%s">View Actions run details</a>' \
             "$workflow_name" "$BUILD_RESULT" "$CHECK_RESULT" "$DEPENDABOT_RESULT" "$OPERATION_RESULT" "$AUDIT_RESULT" \
             "${SHA:0:12}" "$event_name" "$RUN_URL")"
           if ! curl --silent --max-time 15 --max-filesize 65536 --write-out '\nHTTP_STATUS=%{http_code}' \

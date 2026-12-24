@@ -421,11 +421,11 @@ class RepositoryHygieneTest(unittest.TestCase):
             notify = workflow_step_script(UPDATES, "Send the failure through Telegram")
             token, chat = "123456789:token", "54321"
             write_executable(binary / "flyctl", '#!/bin/sh\ncase "$*" in *TELEGRAM_BOT_TOKEN*) printf "%s\\n" "$TELEGRAM_BOT_TOKEN" ;; *TELEGRAM_CHAT_ID*) printf "%s\\n" "$TELEGRAM_CHAT_ID" ;; *) exit 2 ;; esac\n')
-            write_executable(binary / "curl", '#!/bin/sh\nprintf "%s\\nHTTP_STATUS=%s" "$CURL_BODY" "${CURL_STATUS:-200}"\nexit "${CURL_RC:-0}"\n')
-            notify_env = os.environ | {"FLY_API_TOKEN": "synthetic", "FLY_APP": "test-app", "PATH": f"{binary}:{os.environ['PATH']}", "TELEGRAM_BOT_TOKEN": token, "TELEGRAM_CHAT_ID": chat, "CURL_BODY": json.dumps({"ok": True, "result": {"chat": {"id": int(chat)}}}), "WORKFLOW": "Dependency Updates", "EVENT": "workflow_run", "SHA": "a" * 40, "RUN_URL": "https://github.com/owner/repository/actions/runs/1", "BUILD_RESULT": "failure", "CHECK_RESULT": "failure", "DEPENDABOT_RESULT": "skipped", "OPERATION_RESULT": "skipped", "AUDIT_RESULT": "skipped"}
+            write_executable(binary / "curl", '#!/bin/sh\nprintf "%s\\n" "$*" > "$CURL_ARGS"\nprintf "%s\\nHTTP_STATUS=%s" "$CURL_BODY" "${CURL_STATUS:-200}"\nexit "${CURL_RC:-0}"\n')
+            notify_env = os.environ | {"FLY_API_TOKEN": "synthetic", "FLY_APP": "test-app", "PATH": f"{binary}:{os.environ['PATH']}", "CURL_ARGS": str(binary / "curl-args"), "TELEGRAM_BOT_TOKEN": token, "TELEGRAM_CHAT_ID": chat, "CURL_BODY": json.dumps({"ok": True, "result": {"chat": {"id": int(chat)}}}), "WORKFLOW": "Dependency Updates", "EVENT": "workflow_run", "SHA": "a" * 40, "RUN_URL": "https://github.com/owner/repository/actions/runs/1", "BUILD_RESULT": "failure", "CHECK_RESULT": "failure", "DEPENDABOT_RESULT": "skipped", "OPERATION_RESULT": "skipped", "AUDIT_RESULT": "skipped"}
             result = run("/bin/bash", "-c", notify, cwd=ROOT, env=notify_env)
             self.assertEqual(result.returncode, 0, result.stderr)
-            output = result.stderr + result.stdout; self.assertEqual((output.count(token), output.count(chat)), (1, 1))
+            output = result.stderr + result.stdout; args = (binary / "curl-args").read_text(); self.assertEqual((output.count(token), output.count(chat)), (1, 1)); self.assertIn("<b>Workflow failed</b>", args); self.assertNotRegex(args, r"[\u4e00-\u9fff]")
             for overrides in ({"CURL_BODY": '{"ok":true,"ok":false}'}, {"CURL_BODY": '{"ok":false,"ok":true}'},
                               {"CURL_BODY": '{"ok":true,'}, {"CURL_BODY": ' ' * 65536 + '{"ok":true}'},
                               {"CURL_STATUS": "503"}, {"CURL_RC": "18"}, {"CURL_BODY": '{"result":{"ok":true}}'},
@@ -806,7 +806,7 @@ timeout() { case "$2 $3 $4" in
         for path in paths:
             self.assertTrue(not path.is_symlink() and path.is_file(), "expected a regular tracked file")
             self.assertEqual(scan_for_sensitive_data(str(path.relative_to(ROOT))), [])
-            self.assertEqual(scan_for_sensitive_data(path.read_bytes().decode(errors="replace")), [])
+            text = path.read_bytes().decode(errors="replace"); self.assertEqual(scan_for_sensitive_data(text), []); self.assertNotRegex(text, r"[\u4e00-\u9fff]", path)
 
     def test_quality_budgets_do_not_regress(self) -> None:
         budgets = {"README.md": 150, ".env.example": 48, "scripts/container/restic.sh": 520, "scripts/ci/automation_health.py": 190, "scripts/ci/cloudflare_ranges.py": 200, "scripts/ci/validate_action_pin_update.py": 140}
