@@ -66,6 +66,10 @@ Absence of a supported timeout command fails closed.
 **History:** `12d9215` left an unlimited fallback that survived `376f55f`. A timed-out read later
 stopped a local replay at `c9072c1`.
 
+For [Fly SSH](../scripts/ci/run_fly_operation.sh), retry exit 1 only for one isolated tunnel or
+transient API error. In `2b1d52d`, a matching line anywhere could replay a completed backup.
+[Transport tests](../tests/test_fly_operation.py) check both line orders, exact status codes and call counts.
+
 ## One Address Policy
 
 **Final decision:** Startup, backups and the offline audit use the same parser. Check each setting's
@@ -350,7 +354,9 @@ as the build context. Git's default archive permissions allow group writes, chan
 `COPY` layers even when file contents match.
 
 Reuse the release's BuildKit version, platform, labels, timestamp tag and Alpine packages.
-Across days, check account creation dates before attributing a mismatch to source changes.
+Across UTC days, compare package versions and locked account dates. Rebuilding `92595d4` a day
+later changed those dates on both architectures with identical packages. `a177f47` limits file
+timestamps and omits transaction logs. It does not change dates stored inside account files.
 
 ### Documentation-only commits stay outside production builds
 
