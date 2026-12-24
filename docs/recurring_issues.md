@@ -309,7 +309,7 @@ The production audit checks both cleanup jobs without restarting them. Read
 | `0` | The scheduled job passed within its deadline. | Continue. |
 | `1` | Evidence is invalid, incomplete or otherwise unhealthy. | Fail the monitor and investigate. |
 | `3` | The schedule is stale and eligible for recovery. | Allow one dispatch per stale interval. |
-| `4` | A recent run failed with verified job results. | The audit reports cleanup and watchdog failures. Other targets report their own. |
+| `4` | A recent run failed with verified job results. | The audit reports cleanup and watchdog failures. For build and dependency failures, check the original alert. |
 
 #### Avoid duplicate work and alerts
 
@@ -326,6 +326,10 @@ The production audit checks both cleanup jobs without restarting them. Read
 - **Jobs.** `63cc687` missed contradictory jobs. In `92595d4` only promotion checked ownership.
   [verified_jobs](../scripts/ci/automation_health.py) requires the right integer `run_id` even for
   skipped jobs. Cleanup and watchdog cannot both run. Older runs may lack `registry_window`.
+- **Build alerts.** In `b6cd0c8` the watchdog assumed every failed build had sent an alert.
+  For a recent scheduled failure, require one successful `workflow_run` named
+  `Build failure <run_id>.<run_attempt>` on `main`. Only `notify_failure` may run.
+  Missing, pending or conflicting evidence fails the watchdog without replaying the build.
 - **Retries.** Require complete history if the first 100 runs omit the target. At `b9b972d` manual
   drills consumed retries. Exempt only proven maintenance that skipped the dependency check.
   [Automation tests](../tests/test_automation_health.py) cover mixed runs.

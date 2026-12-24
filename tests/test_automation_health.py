@@ -25,7 +25,7 @@ OLD_CACHE = dict(id=1, ref="refs/heads/main", key=BLOB, last_accessed_at="2026-1
 
 
 def run(**fields):
-    return dict(id=1, status="completed", conclusion="success", event="schedule",
+    return dict(id=1, run_attempt=2, status="completed", conclusion="success", event="schedule",
                 created_at="2026-10-29T11:00:00Z", display_title=TITLE, head_branch="main") | fields
 
 
@@ -33,14 +33,19 @@ def job(name="check", conclusion="success", status="completed"):
     return {"name": name, "status": status, "conclusion": conclusion}
 
 
+NOTICE = run(id=3, event="workflow_run", display_title="Build failure 1.2")
+NOTICE_JOBS = [job("notify_failure"), *(job(k, "skipped") for k in ("check", "fly_operation", "production_audit", "dependabot_automerge"))]
+
+
 class AutomationHealthTest(unittest.TestCase):
     def check(self, runs, *, jobs=None, workflow="workflow.yml", name="check", age=7200,
-              title=None, state="active", dispatches=None, manual_jobs=None):
+              title=None, state="active", dispatches=None, manual_jobs=None, alerts=None):
         target = f"{ACTIONS}/workflows/{workflow}"
         payloads = {target: {"state": state}}
-        for event, rows in (("schedule", runs), ("workflow_dispatch", dispatches)):
+        for event, source, rows in (("schedule", target, runs), ("workflow_dispatch", target, dispatches),
+                                    ("workflow_run", f"{ACTIONS}/workflows/dependency_updates.yml", alerts)):
             if rows is not None:
-                path = f"{target}/runs?event={event}&branch=main&per_page=100"
+                path = f"{source}/runs?event={event}&branch=main&per_page=100"
                 payloads[path] = {"workflow_runs": rows[:100], "total_count": len(rows)}
         for run_id, items in {1: [job()] if jobs is None else jobs, **(manual_jobs or {})}.items():
             if isinstance(items, list):
@@ -51,14 +56,13 @@ class AutomationHealthTest(unittest.TestCase):
     def test_active_needs_a_recent_completed_success(self):
         for status in ("queued", "in_progress", "pending", "requested", "waiting"):
             active = run(id=2, status=status, conclusion=None)
-            with self.subTest(status=status):
-                self.assertEqual(self.check([active, run()], age=3600)[0], 0)
-                stuck = dict(active, created_at="2026-10-29T09:59:59Z")
-                self.assertEqual(self.check([run(), stuck, dict(active, id=3)])[0], health.UNHEALTHY)
-                self.assertEqual(self.check([run(), stuck], title=TITLE, age=7201)[0], health.HEALTHY)
-                recent = dict(active, created_at="2026-10-29T12:00:00Z")
-                for rows, age in (([active], 7200), ([active], 60), ([run(), active], 60), ([run(), recent], 60)):
-                    self.assertEqual(self.check(rows, age=age, dispatches=[])[0], health.UNHEALTHY)
+            stuck = dict(active, created_at="2026-10-29T09:59:59Z")
+            recent = dict(active, created_at="2026-10-29T12:00:00Z")
+            self.assertEqual(self.check([active, run()], age=3600)[0], health.HEALTHY)
+            self.assertEqual(self.check([run(), stuck], title=TITLE, age=7201)[0], health.HEALTHY)
+            for rows, age in (([active], 7200), ([active], 60), ([run(), active], 60),
+                              ([run(), recent], 60), ([run(), stuck, dict(active, id=3)], 7200)):
+                self.assertEqual(self.check(rows, age=age, dispatches=[])[0], health.UNHEALTHY, rows)
 
     def test_latest_exact_natural_schedule_wins(self):
         self.assertEqual(self.check([], state="disabled_inactivity")[0], 1)
@@ -123,13 +127,18 @@ class AutomationHealthTest(unittest.TestCase):
                 self.assertEqual(status, health.UNHEALTHY, (age, outcome, jobs))
 
     def assert_schedules(self, workflow, names, valid):
-        options = dict(workflow=workflow, name=names[0])
+        options = dict(workflow=workflow, name=names[0], alerts=[NOTICE], manual_jobs={3: NOTICE_JOBS})
         for states in product(("success", "failure", "skipped"), repeat=len(names)):
             jobs = [job(name, state) for name, state in zip(names, states)]
             for outcome, code in (("success", health.HEALTHY), ("failure", health.TARGET_FAILED)):
                 expected = code if valid.get(states) == outcome else health.UNHEALTHY
-                status, _ = self.check([run(conclusion=outcome)], jobs=jobs, **options)
-                self.assertEqual(status, expected, (options, states, outcome))
+                self.assertEqual(self.check([run(conclusion=outcome)], jobs=jobs, **options)[0], expected, states)
+            if states not in valid or workflow == "ghcr_cleanup.yml":
+                continue
+            invalid = [jobs[:i] + jobs[i + 1:] for i in range(len(jobs))]
+            invalid.extend((jobs[:1], [*jobs[:-1], dict(jobs[-1], run_id=2)], jobs + [jobs[-1]], jobs + [job("extra")]))
+            for rows in invalid:
+                self.assertEqual(self.check([run(conclusion=valid[states])], jobs=rows, **options)[0], health.UNHEALTHY)
 
     def test_dependency_schedule_requires_all_jobs_and_notified_failures(self):
         ok, fail, skip = "success", "failure", "skipped"
@@ -137,12 +146,17 @@ class AutomationHealthTest(unittest.TestCase):
         valid = {(*s, skip, ok): fail for s in product((ok, fail), repeat=3) if fail in s}
         valid[ok, ok, ok, skip, skip] = ok
         self.assert_schedules("dependency_updates.yml", names, valid)
-        for states, outcome in valid.items():
-            jobs = [job(name, state) for name, state in zip(names, states)]
-            invalid = [jobs[:i] + jobs[i + 1:] for i in range(len(jobs))]
-            invalid.append([*jobs[:-1], dict(jobs[-1], run_id=2)])
-            for bad in (*invalid, jobs + [jobs[-1]], jobs + [job("extra")]):
-                self.assertEqual(self.check([run(conclusion=outcome)], jobs=bad, workflow="dependency_updates.yml")[0], 1)
+
+    def test_build_failure_needs_the_matching_alert(self):
+        jobs = [job("rebuild_check"), job("build", "failure"), job("deploy", "skipped")]
+        for alerts, rows in (([], NOTICE_JOBS), ([dict(NOTICE, display_title="Build failure 1.1")], NOTICE_JOBS),
+                             ([dict(NOTICE, conclusion="failure")], NOTICE_JOBS), ([NOTICE, dict(NOTICE, id=4)], NOTICE_JOBS),
+                             ([dict(NOTICE, event="push")], NOTICE_JOBS), ([NOTICE], []), ([NOTICE], NOTICE_JOBS[1:]),
+                             ([NOTICE], [*NOTICE_JOBS[:-1], dict(NOTICE_JOBS[-1], conclusion=[])]),
+                             ([NOTICE], [dict(NOTICE_JOBS[0], run_id=2), *NOTICE_JOBS[1:]])):
+            result = self.check([run(conclusion="failure")], workflow="build_and_deploy.yml", name="rebuild_check",
+                                jobs=jobs, alerts=alerts, manual_jobs={a["id"]: rows for a in alerts})
+            self.assertEqual(result[0], health.UNHEALTHY, (alerts, rows))
 
     def test_build_and_cleanup_failures_have_separate_reporting(self):
         ok, fail, skip = "success", "failure", "skipped"
@@ -151,25 +165,20 @@ class AutomationHealthTest(unittest.TestCase):
             (ok, ok, ok): ok, (ok, ok, skip): ok, (ok, skip, skip): ok,
             (fail, skip, skip): fail, (ok, fail, skip): fail, (ok, ok, fail): fail,
         })
-        for jobs in ([job("rebuild_check")], [job("rebuild_check"), job("deploy", fail)]):
-            options = dict(workflow="build_and_deploy.yml", name="rebuild_check", jobs=jobs, age=60)
-            self.assertEqual(self.check([run(conclusion=fail)], **options)[0], health.UNHEALTHY)
         names = ("cleanup", "dependency_watchdog")
         valid = {(ok, skip): ok, (fail, skip): fail}
         for pair, window in ((names, ok), (names[::-1], skip)):
             self.assert_schedules("ghcr_cleanup.yml", pair, valid)
-            current = {(*s, window): result for s, result in valid.items()}
-            self.assert_schedules("ghcr_cleanup.yml", (*pair, "registry_window"), current)
+            self.assert_schedules("ghcr_cleanup.yml", (*pair, "registry_window"), {(*s, window): v for s, v in valid.items()})
         options = dict(workflow="ghcr_cleanup.yml", name="cleanup", jobs=[job("cleanup", fail), job(names[1], skip)])
         self.assertEqual(self.check([run(conclusion=fail)], age=60, dispatches=[], **options)[0], health.STALE)
 
     def test_malformed_responses_fail_closed(self):
-        for invalid in ("bad", run(id=True), run(id=0), run(status="mystery"), run(status=[]),
-                        run(conclusion=None), run(status="queued"), run(created_at="yesterday"),
-                        run(created_at="2026-10-29T13:00:00Z"), run(event=None), run(display_title=1)):
-            for title in (None, "Nightly cleanup"):
-                with self.subTest(invalid=invalid, title=title), self.assertRaises(health.HealthError):
-                    self.check([invalid], title=title, dispatches=[])
+        invalid = ["bad", run(id=True), run(id=0), run(status="mystery"), run(status=[]), run(conclusion=None),
+                   run(status="queued"), run(created_at="yesterday"), run(created_at="2026-10-29T13:00:00Z"),
+                   run(event=None), run(display_title=1)]
+        for row, title in product(invalid, (None, "Nightly cleanup")):
+            self.assertRaises(health.HealthError, self.check, [row], title=title, dispatches=[])
         for options in ({"jobs": "bad"}, {"jobs": [None]}, {"state": {}}, {"title": 1}, {"title": ""}):
             self.assertRaises(health.HealthError, self.check, [run()], **options)
         other = run(display_title="Nightly cleanup")
@@ -223,16 +232,15 @@ class AutomationHealthTest(unittest.TestCase):
     def test_watchdog_checks_both_targets_even_after_failure(self):
         stubs = """timeout() {
             echo "$2 $5"
-            [[ $2 == gh ]] && return "$DISPATCH"
-            [[ $2 == python3 && $5 == build_and_deploy.yml ]] && return "$BUILD"
-            [[ $2 == python3 && $5 == dependency_updates.yml ]] && return "$DEPS"
-            exit 2
+            case "$2 $5" in 'gh '*) return "$DISPATCH" ;; 'python3 build_and_deploy.yml') return "$BUILD" ;;
+                'python3 dependency_updates.yml') return "$DEPS" ;; *) exit 2 ;; esac
         }"""
         for build, deps, dispatch, expected in ((1, 0, 0, 1), (4, 4, 0, 0), (0, 124, 0, 1),
                                                  (3, 3, 1, 1), (3, 0, 0, 0), (0, 3, 1, 1)):
             result = self.step("Restart stale automations", stubs, BUILD=str(build), DEPS=str(deps), DISPATCH=str(dispatch))
             self.assertEqual(result.returncode, expected, result.stderr)
             self.assertIn("python3 dependency_updates.yml", result.stdout)
+            self.assertEqual(result.stdout.count("its own workflow reports the root cause"), (build == 4) + (deps == 4))
             self.assertEqual(result.stdout.count("gh "), (build == 3) + (deps == 3))
 
     def cleanup_requests(self, artifacts, caches, *, fail="", expected=()):
