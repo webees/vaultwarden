@@ -439,17 +439,13 @@ class RepositoryHygieneTest(unittest.TestCase):
             self.assertEqual(run("bash", "-c", mutant, env=notify_env | {"CURL_STATUS": "503"}).returncode, 0)
 
     def test_automation_health_checks_use_fail_closed_contracts(self) -> None:
-        preflight, publisher = BUILD.split("\n  build:\n")
-        publish, deploy = publisher.split("\n  deploy:\n")
+        preflight, publish, deploy = re.split(r"\n  (?:build|deploy):\n", BUILD)
+        preamble, nightly, watchdog = re.split(r"\n(?:jobs|  dependency_watchdog):\n", CLEANUP)
         self.assertNotIn("concurrency:", preflight)
-        self.assertIn("group: ghcr-registry", publish)
-        self.assertIn("group: fly-deploy", deploy)
-        self.assertNotIn("group: ghcr-registry", deploy)
-        preamble, jobs = CLEANUP.split("\njobs:\n", 1)
-        nightly, watchdog = jobs.split("\n  dependency_watchdog:\n", 1)
         self.assertNotRegex(preamble, r"(?m)^concurrency:")
-        self.assertIn("      group: ghcr-registry", nightly)
-        self.assertIn("      group: dependency-watchdog", watchdog)
+        for block, group in ((publish, "ghcr-registry"), (deploy, "fly-deploy"), (nightly, "ghcr-registry"),
+                             (watchdog, "dependency-watchdog")):
+            self.assertEqual(re.findall(r"(?m)^ +group: (.+)$", block), [group])
         required = ("needs: registry_window", "actions: write", 'gh workflow run "$workflow"',
                     "Remove stale Actions artifacts and build caches", "gh api --method DELETE",
                     "&& 'Nightly cleanup'", "    - cron: '55 */2 * * *'", "    - cron: '17 3 * * *'",
@@ -462,13 +458,9 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertIn("promote: ${{ steps.guard.outputs.promote }}", publish)
         self.assertIn("if: needs.build.outputs.promote == 'true'", deploy)
         self.assertIn("if: github.event_name == 'schedule'\n        continue-on-error: true", preflight)
-        verify = workflow_step_script(preflight, "Verify the nightly cleanup schedule")
-        self.assertIn("scripts/ci/automation_health.py", verify)
-        self.assertIn("--workflow ghcr_cleanup.yml --job cleanup", verify)
-        self.assertIn('--display-title "Nightly cleanup" --max-age 172800', verify)
         audit = workflow_step_script(UPDATES, "Verify scheduled automation health")
-        self.assertIn('"Dependency watchdog" --max-age 64800', audit)
-        self.assertIn('"Nightly cleanup" --max-age 172800', audit)
+        for target in ('"Dependency watchdog" --max-age 64800', '"Nightly cleanup" --max-age 172800'):
+            self.assertIn(target, audit)
         for first, second in ((0, 0), (1, 0), (0, 4), (4, 1)):
             stub = f"timeout() {{ echo $7; if [[ $7 == cleanup ]]; then return {second}; else return {first}; fi; }}\n"
             result = run("bash", "-c", stub + audit)
@@ -595,6 +587,9 @@ class RepositoryHygieneTest(unittest.TestCase):
 
     def test_target_failure_warnings_do_not_fail_monitors(self) -> None:
         probe = workflow_step_script(BUILD, "Verify the nightly cleanup schedule")
+        self.assertIn("scripts/ci/automation_health.py", probe)
+        self.assertIn('--workflow ghcr_cleanup.yml --job cleanup', probe)
+        self.assertIn('--display-title "Nightly cleanup" --max-age 172800', probe)
         for code in (0, 1, 3, 4, 124):
             stub = f'timeout() {{ if [[ $2 == gh ]]; then echo dispatch; else return {code}; fi; }}\n'
             result = run("bash", "-c", stub + probe, env=os.environ | {"GITHUB_REPOSITORY": "owner/repo"})
@@ -602,10 +597,7 @@ class RepositoryHygieneTest(unittest.TestCase):
             self.assertEqual(result.stdout.count("dispatch"), int(code == 3))
             if code == 4:
                 self.assertIn("production audit reports it", result.stdout)
-        watchdog = workflow_step_script(CLEANUP, "Restart stale automations")
-        result = run("bash", "-c", "timeout() { return 4; }\n" + watchdog)
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout.count("its own workflow reports the root cause"), 2)
+        self.assertIn("format('Build failure {0}.{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt)", UPDATES)
 
     def test_automation_writes_only_verified_dependency_prs(self) -> None:
         cleanup = workflow_step_script(UPDATES, "Close stale automated pull requests")

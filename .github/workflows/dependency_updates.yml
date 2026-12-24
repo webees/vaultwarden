@@ -1,4 +1,7 @@
 name: Dependency Updates
+run-name: >-
+  ${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'failure'
+      && format('Build failure {0}.{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) || '' }}
 
 on:
   workflow_run:
