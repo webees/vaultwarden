@@ -42,7 +42,7 @@ exit "$MAIL_EXIT"
 """)
     write_executable(root / "curl", r"""
 printf '%s\n' "$@" > "$CURL_ARGS_FILE"
-printf '%s\nHTTP_STATUS=%s\n' "$CURL_BODY" "$CURL_STATUS"
+printf '%b\nHTTP_STATUS=%s\n' "$CURL_BODY" "$CURL_STATUS"
 exit "$CURL_EXIT"
 """)
     (root / "tmp").mkdir()
@@ -147,16 +147,17 @@ class NotificationDeliveryTest(unittest.TestCase):
         self.assertIn(f"Telegram notification failed ({reason})", output)
         self.assertNotIn("Telegram notification sent", output)
 
-    def test_curl_failure_overrides_a_success_response(self) -> None:
+    def test_transport_errors_override_the_response_and_hide_diagnostics(self) -> None:
         self.assert_telegram_failure("curl exit 28", CURL_EXIT="28")
-
-    def test_connection_failure_preserves_curl_exit_and_redacts_diagnostics(self) -> None:
-        self.assert_telegram_failure(
-            "curl exit 7", CURL_EXIT="7", CURL_STATUS="000", CURL_BODY=f"failed to send to {TELEGRAM_TOKEN}",
-        )
-
-    def test_missing_http_response_fails(self) -> None:
+        self.assert_telegram_failure("curl exit 7", CURL_EXIT="7", CURL_STATUS="000", CURL_BODY=TELEGRAM_TOKEN)
         self.assert_telegram_failure("no HTTP response", CURL_STATUS="000")
+
+    def test_telegram_response_limit_is_independent_of_log_size(self) -> None:
+        body = '{"ok":true}'.rjust(65536)
+        for valid in ('{"result":"' + 'x' * 100 + '","ok":true}', body):
+            self.run_notify_test(0, CURL_BODY=valid, RESTIC_LOG_MAX_BYTES="64")
+        for invalid in ("x" + body[-128:], " " + body, r'{"ok":tr\000ue}', r'{"ok":true}\036', r'{"ok":true}\037'):
+            self.assert_telegram_failure("HTTP 200", CURL_BODY=invalid, RESTIC_LOG_MAX_BYTES="64")
 
     def test_telegram_rejection_fails_the_command_and_redacts_secrets(self) -> None:
         body = f'{{"ok":false,"description":"rejected {TELEGRAM_TOKEN} for {TELEGRAM_CHAT_ID}"}}'
@@ -172,8 +173,7 @@ class NotificationDeliveryTest(unittest.TestCase):
 
 class SmtpSinkBindingTest(unittest.TestCase):
     def test_the_test_sink_binds_to_loopback_by_default(self) -> None:
-        args = smtp_sink.parse_args(["--cert", "cert", "--key", "key", "--out", "message", "--ready", "port"])
-        self.assertEqual(args.bind, "127.0.0.1")
+        self.assertEqual(smtp_sink.parse_args("--cert cert --key key --out message --ready port".split()).bind, "127.0.0.1")
         self.assertEqual(smtp_sink.create_tls_context().minimum_version, ssl.TLSVersion.TLSv1_2)
 
     def test_only_the_first_valid_message_over_starttls_is_saved(self) -> None:

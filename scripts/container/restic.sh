@@ -161,17 +161,17 @@ repository_access() {
 send_telegram() {
     [ -z "$TELEGRAM_BOT_TOKEN" ] && return 0
     local out rc=0 status body
-    out="$(curl -sS -m 10 --retry 2 -w '\nHTTP_STATUS=%{http_code}' --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+    out="$(curl -s -m 10 --retry 2 --max-filesize 65536 -w '\nHTTP_STATUS=%{http_code}' --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
         --data-urlencode "text=[$APP_NAME] $1" --data-urlencode disable_web_page_preview=true \
-        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" 2>&1 | tail -c "$MAX_LOG_BYTES")" || rc=$?
+        "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" 2>/dev/null |
+        tail -c "$((65536 + 16 + 2))" | LC_ALL=C tr '\000\036\037' '\001')" || rc=$?
     status="${out##*$'\n'HTTP_STATUS=}"
     body="${out%$'\n'HTTP_STATUS=*}"
-    if [ "$rc" -eq 0 ] && [ "$status" = 200 ] &&
-        [ "$(printf '%s' "$body" | json_value "(SELECT group_concat(type) FROM json_each(body) WHERE key='ok')")" = true ]; then
+    if [[ $rc == 0 && $status == 200 ]] &&
+        printf '%s' "$body" | json_value "(SELECT group_concat(type) FROM json_each(body) WHERE key='ok')" | grep -qx true; then
         log_safe "Telegram notification sent"
         return 0
-    fi
-    if [ "$rc" -ne 0 ]; then log_safe "Telegram notification failed (curl exit ${rc})"
+    elif [ "$rc" -ne 0 ]; then log_safe "Telegram notification failed (curl exit ${rc})"
     elif [[ "$status" =~ ^[0-9]+$ ]] && [ "$status" != 000 ]; then log_safe "Telegram notification failed (HTTP ${status})"
     else log_safe "Telegram notification failed (no HTTP response)"; fi
     [ -z "$body" ] || log_safe "Telegram response <redacted>"

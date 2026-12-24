@@ -363,3 +363,7 @@ a single `To` header, in any order. `SmtpSinkBindingTest` checks rejection, retr
 Run `40983432496` corrupted JSON by masking an identifier before parsing. Require HTTP 200 and a
 true top-level boolean on the raw response. Never print a raw response. Test malformed and nested
 success, transport failures and redaction separately.
+
+In `b9b972d`, log truncation could hide a valid Telegram reply or accept a malformed suffix.
+Check the entire body up to 64 KiB. Reserve 16 bytes for the HTTP trailer, one optional newline
+and one overflow byte.
