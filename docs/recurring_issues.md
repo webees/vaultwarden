@@ -288,8 +288,12 @@ The Shanghai build minute sets the tag and package cache key. The commit time se
 creation label and `SOURCE_DATE_EPOCH`. BuildKit caps newer file times with `rewrite-timestamp`.
 Keep APK transaction logs in CI.
 
-To compare platform digests, rebuild a clean Git archive with the same builder, tag, labels
-and package versions. A new release minute or Alpine update can change the digest.
+To reproduce a platform digest, use `git -c tar.umask=0022 archive --format=tar "$revision"`
+as the build context. Git's default archive permissions allow group writes, changing both
+`COPY` layers even when file contents match.
+
+Reuse the release's BuildKit version, platform, labels, timestamp tag and Alpine packages.
+Across days, check account creation dates before attributing a mismatch to source changes.
 
 1. **Publish one timestamp.** Run `40985898001` left an unverified image. After `f47a69d` extra tags
    still passed. Push only a 12-digit Shanghai timestamp. Use metadata for labels. Check invalid
