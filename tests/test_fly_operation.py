@@ -12,8 +12,7 @@ import textwrap
 import unittest
 
 
-ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "scripts/ci/run_fly_operation.sh"
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts/ci/run_fly_operation.sh"
 DIGEST = "sha256:" + "d" * 64
 IMAGE = "ghcr.io/owner/repo@" + DIGEST
 RELEASE = {"Version": 2, "Status": "complete", "InProgress": False, "ImageRef": IMAGE}
@@ -29,7 +28,7 @@ class FlyOperationTest(unittest.TestCase):
     def run_operation(self, mode: str, **overrides: str) -> tuple[subprocess.CompletedProcess[str], int]:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            binary = root / "flyctl"
+            binary, calls = root / "flyctl", root / "calls"
             binary.write_text(textwrap.dedent("""\
                 #!/bin/sh
                 echo "$*" >> calls
@@ -48,8 +47,7 @@ class FlyOperationTest(unittest.TestCase):
                     [ "$(wc -l < calls)" -gt 1 ] && exit 0
                     echo 'Error: tunnel unavailable: timed out (context deadline exceeded)' >&2; exit 1 ;;
                   permanent-failure:ssh) echo 'Error: invalid command' >&2; exit 2 ;;
-                  remote-failure:ssh) echo 'restic: HTTP 503, connection reset' >&2; exit 1 ;;
-                  always-transient:ssh) echo 'Error: tunnel unavailable: connection refused' >&2; exit 1 ;;
+                  diagnostic:ssh) echo "$DIAGNOSTIC" >&2; exit 1 ;;
                   timeout:ssh) exit 124 ;;
                   ok:ssh) [ "$6" = "/restic.sh verify" ] || exit 99; echo 'private' ;;
                   *) exit 99 ;;
@@ -63,7 +61,6 @@ class FlyOperationTest(unittest.TestCase):
                 **overrides,
             }
             result = subprocess.run(["bash", str(SCRIPT)], cwd=root, env=env, text=True, capture_output=True, timeout=10)
-            calls = root / "calls"
             return result, len(calls.read_text().splitlines()) if calls.exists() else 0
 
     def test_allowlist_redaction_and_retry_budget(self) -> None:
@@ -75,7 +72,7 @@ class FlyOperationTest(unittest.TestCase):
         for operation in ("verify", "deploy"):
             result, calls = self.run_operation("ok", OPERATION=operation, EXPECTED_IMAGE=IMAGE, FLY_LOG_REDACT="s/")
             self.assertEqual((result.returncode, calls), (2, 0))
-        result, calls = self.run_operation("always-transient", FLY_OPERATION_RETRY_DELAY_SECONDS="60")
+        result, calls = self.run_operation("diagnostic", DIAGNOSTIC="tunnel unavailable", FLY_OPERATION_RETRY_DELAY_SECONDS="60")
         self.assertEqual((result.returncode, calls), (1, 1))
         self.assertIn("No budget", result.stderr)
 
@@ -131,8 +128,7 @@ class FlyOperationTest(unittest.TestCase):
             self.assertNotIn("private", result.stderr + result.stdout)
         result, calls = self.audit(mode="pending", DEPLOY_VERIFY_TIMEOUT_SECONDS="30", DEPLOY_VERIFY_POLL_SECONDS="1")
         self.assertEqual((result.returncode, calls), (0, 3), result.stderr)
-        invalid = {"DEPLOY_VERIFY_POLL_SECONDS": "0", "DEPLOY_VERIFY_TIMEOUT_SECONDS": "-1",
-                   "FLY_OPERATION_BUDGET_SECONDS": "0"}
+        invalid = dict(DEPLOY_VERIFY_POLL_SECONDS="0", DEPLOY_VERIFY_TIMEOUT_SECONDS="-1", FLY_OPERATION_BUDGET_SECONDS="0")
         for operation in ("deploy", "verify-production"):
             for key, value in invalid.items():
                 result, calls = self.audit(operation=operation, **{key: value})
@@ -146,19 +142,23 @@ class FlyOperationTest(unittest.TestCase):
             self.assertIn("masked error" if mode == "failed" else "masked warning", result.stderr)
 
     def test_transport_retries_only_connection_failures_within_budget(self) -> None:
-        for mode, code, attempts, message in (
-            ("transient-then-success", 0, 2, "retrying in 0s"),
-            ("remote-failure", 1, 1, "restic: HTTP 503"),
-            ("permanent-failure", 2, 1, "invalid command"),
-            ("always-transient", 1, 3, "remained unavailable after 3 attempts"),
-            ("timeout", 124, 1, "exceeded its 60s budget"),
-        ):
-            with self.subTest(mode=mode):
-                result, calls = self.run_operation(mode)
-                self.assertEqual((result.returncode, calls), (code, attempts))
+        remote, tunnel = "restic: HTTP 503, connection reset", "Error: tunnel unavailable: connection refused"
+        api = "Error contacting Fly.io API: HTTP 503"
+        cases = [
+            ("transient-then-success", "", 0, 2, "retrying in 0s"),
+            ("permanent-failure", "", 2, 1, "invalid command"),
+            ("timeout", "", 124, 1, "exceeded its 60s budget"),
+        ]
+        for error in (remote, f"{remote}\n{tunnel}", f"{api}\n{remote}", api + "0"):
+            cases.append(("diagnostic", error, 1, 1, error))
+        for error in (tunnel, api):
+            cases.append(("diagnostic", error, 1, 3, "remained unavailable after 3 attempts"))
+        for mode, diagnostic, code, expected, message in cases:
+            with self.subTest(mode=mode, diagnostic=diagnostic):
+                result, calls = self.run_operation(mode, OPERATION="backup", DIAGNOSTIC=diagnostic)
+                self.assertEqual((result.returncode, calls), (code, expected))
                 self.assertIn(message, result.stdout + result.stderr)
-                if attempts == 1:
-                    self.assertNotIn("retrying", result.stderr)
+                self.assertEqual(result.stderr.count("retrying"), expected - 1)
 
 
 if __name__ == "__main__":
