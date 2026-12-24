@@ -47,7 +47,7 @@ SENSITIVE_PATTERNS = (
     ("legacy application prefix", re.compile("xv" + "x-")),
     ("provider token", re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}")),
     ("bot token", re.compile(r"(?<![0-9])[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}")),
-    ("storage identifier", re.compile(r"s3://[a-f0-9]{20,}\.r2\.cloudflarestorage\.com")),
+    ("storage identifier", re.compile(r"\b[a-f0-9]{20,}(?:\.[a-z0-9-]+)?\.r2\.cloudflarestorage\.com\b", re.I)),
     ("deployment token", re.compile(r"\bFlyV1 [A-Za-z0-9_+/=.-]{32,}")),
     ("access key ID", re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b")),
     ("private key", re.compile(r"-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----")),
@@ -61,14 +61,12 @@ def sections(text: str) -> dict[str, str]:
 
 def assert_recurrence_contract(case: unittest.TestCase, text: str) -> None:
     found = sections(text)
-    for required in ("Target-Mode Prompt", "Every-Round Goal Gate"):
-        case.assertIn(required, found)
+    required = {"Target-Mode Prompt", "Every-Round Goal Gate"}
+    case.assertEqual(found.keys(), required | CLASS_EVIDENCE.keys())
     prompt_and_gate = found["Target-Mode Prompt"] + found["Every-Round Goal Gate"]
     for clause in RECURRING_GOAL_GATE_CLAUSES:
         case.assertIn(clause, prompt_and_gate)
 
-    classes = set(found) - {"Target-Mode Prompt", "Every-Round Goal Gate"}
-    case.assertEqual(classes, set(CLASS_EVIDENCE))
     for title, (authority, mutation) in CLASS_EVIDENCE.items():
         body = found[title]
         for field in ("History:", "Final decision:", "Authority:", "Mutation control:", "Regression gate:"):
@@ -109,10 +107,9 @@ class RecurringContractTest(unittest.TestCase):
     def test_contract_mutation_removes_authoritative_field(self) -> None:
         text = DOC.read_text(encoding="utf-8")
         assert_recurrence_contract(self, text)
-        with self.assertRaises(AssertionError):
-            assert_recurrence_contract(self, text.replace("Mutation control:", "Check:", 1))
-        with self.assertRaises(AssertionError):
-            assert_recurrence_contract(self, text.replace("Cloudflare Ranges", "Ranges", 1))
+        for field, replacement in (("Mutation control:", "Check:"), ("Cloudflare Ranges", "Ranges")):
+            with self.assertRaises(AssertionError):
+                assert_recurrence_contract(self, text.replace(field, replacement, 1))
 
 
 class RecurringMutationTest(unittest.TestCase):
@@ -196,18 +193,21 @@ restic() {
         mutated.suite.bad.assert_not_called()
 
     def test_privacy_mutation_detects_planted_identifier(self) -> None:
+        suffix = ".r2.cloudflarestorage.com"
+        host = "a" * 32 + suffix
         safe = ("sample FlyV1 <token> PUBLIC KEY", "FlyV1 " + "z" * 31, "AKIA" + "0" * 15, "ASIA" + "A" * 17,
-                "Z" * 50 + "AKIA" + "Z" * 66)
+                "Z" * 50 + "AKIA" + "Z" * 66, "a" * 19 + suffix, "<account>" + suffix, host + "pany")
         self.assertEqual(scan_for_sensitive_data("\n".join(safe)), [])
-        for label, sample in (
-            ("legacy application prefix", "xv" + "x-leak"),
-            ("deployment token", "FlyV1 " + "z" * 32),
-            ("access key ID", "AKIA" + "0" * 16),
-            ("access key ID", "ASIA" + "A" * 16),
-            ("private key", "-----BEGIN " + "OPENSSH PRIVATE KEY-----"),
-            ("private key", "-----BEGIN " + "PRIVATE KEY-----"),
-        ):
-            self.assertEqual(scan_for_sensitive_data(sample), [label])
+        samples = {
+            "legacy application prefix": ["xv" + "x-leak"],
+            "deployment token": ["FlyV1 " + "z" * 32],
+            "access key ID": ["AKIA" + "0" * 16, "ASIA" + "A" * 16],
+            "private key": ["-----BEGIN " + kind + "PRIVATE KEY-----" for kind in ("OPENSSH ", "")],
+            "storage identifier": ["s3://" + "a" * 20 + suffix, host, "https://" + host.upper(), "a" * 32 + ".eu" + suffix],
+        }
+        for label, cases in samples.items():
+            for sample in cases:
+                self.assertEqual(scan_for_sensitive_data(sample), [label])
 
     def assert_clean_history(self, root: Path) -> None:
         shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=root, timeout=10)

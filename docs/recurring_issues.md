@@ -178,6 +178,9 @@ contents separately. Results cover only the checked patterns and local refs.
 **History:** `0ab0f23` through `c690cac` removed identifying data. Patch checks missed binary
 files and merge-only changes. In `e7861c9` the header test passed with an empty log.
 
+The storage check in `cbcb78f` required an S3 URL. Match the account hostname instead, including
+HTTPS URLs, bare hosts and jurisdiction-specific endpoints.
+
 ## Script Boundary
 
 **Final decision:** Copy only runtime scripts and configuration into the image. Exclude CI tools,
