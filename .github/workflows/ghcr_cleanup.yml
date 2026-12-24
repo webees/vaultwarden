@@ -65,6 +65,9 @@ jobs:
                   | if (fromdateiso8601 | todateiso8601) == . then .
                     else error("invalid cache timestamp") end;
                 def valid_id: type == "number" and . > 0 and . < 9007199254740992 and floor == .;
+                def nonempty: type == "string" and length > 0;
+                def buildkit_key:
+                  test("\\A(buildkit-blob-1-sha256:[0-9a-f]{64}|index-buildkit-1-[0-9a-f]{8}#[0-9]+)\\z");
                 if length == 0 or any(.[]; .[$field] | type != "array") then error("missing list") end
                 | (map(.[$field]) | add) as $rows
                 | ($rows | length) as $total
@@ -73,8 +76,10 @@ jobs:
                 | ($cutoff | utc_seconds) as $limit
                 | $rows[]
                 | if $field == "artifacts" then select(.name | endswith(".dockerbuild"))
-                  else select(.ref == "refs/heads/main" and (.key | test("^(index-)?buildkit-.+")))
-                     | select((.last_accessed_at | utc_seconds) < $limit) end
+                  elif (.ref | nonempty) and (.key | nonempty) then
+                    select((.last_accessed_at | utc_seconds) < $limit)
+                    | select(.ref == "refs/heads/main" and (.key | buildkit_key))
+                  else error("invalid cache metadata") end
                 | .id | floor'
           }
           # Validate both complete lists before sending the first delete request.
