@@ -215,8 +215,11 @@ Keep retention in [GHCR Cleanup](../.github/workflows/ghcr_cleanup.yml). In `83b
 called the same action. Since `f42b4da`, builds request cleanup through that workflow. Keep the
 policy there while it has a single caller.
 
-Validate both paginated lists before deletion. Remove artifacts ending in `.dockerbuild` regardless of age.
-Only remove BuildKit caches on `main` whose last access was more than seven days ago.
+Validate every page of both lists before deleting anything. Remove `.dockerbuild` artifacts of any age.
+Delete only BuildKit v1 blobs and indexes on `main` last accessed more than seven days ago.
+
+Prefix matching in `63cc687` could select unrelated caches. Match the entire key. Keep unknown formats
+until their ownership and retention rules are verified.
 
 `6f0cbaf` selected legacy build records. After `b9b972d`, a later invalid entry could stop a partial
 cleanup. [Automation tests](../tests/test_automation_health.py) check exact requests, malformed pages
