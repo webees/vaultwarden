@@ -281,6 +281,13 @@ but cannot supply that evidence. Check each target independently.
 
 ### Image Promotion
 
+The Shanghai build minute sets the tag and package cache key. The commit time sets the OCI
+creation label and `SOURCE_DATE_EPOCH`. BuildKit caps newer file times with `rewrite-timestamp`.
+Keep APK transaction logs in CI.
+
+To compare platform digests, rebuild a clean Git archive with the same builder, tag, labels
+and package versions. A new release minute or Alpine update can change the digest.
+
 1. **Publish one timestamp.** Run `40985898001` left an unverified image. After `f47a69d` extra tags
    still passed. Push only a 12-digit Shanghai timestamp. Use metadata for labels. Check invalid
    tags with `test_image_timestamp` and verify the write by reading it back.

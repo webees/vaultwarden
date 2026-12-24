@@ -127,6 +127,7 @@ jobs:
           set -eu
           value="$(TZ=Asia/Shanghai date +%Y%m%d%H%M)"
           [[ "$value" =~ ^[0-9]{12}$ ]] || { echo "::error::Invalid image timestamp"; exit 1; }
+          git log -1 --format='epoch=%ct%ncreated=%cI' HEAD >> "$GITHUB_OUTPUT"
           echo "value=${value}" >> "$GITHUB_OUTPUT"
           echo "Image timestamp: ${value}"
 
@@ -136,6 +137,7 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: type=raw,value=${{ steps.timestamp.outputs.value }}
+          labels: org.opencontainers.image.created=${{ steps.timestamp.outputs.created }}
 
       - name: Build and push multi-arch image
         id: publish
@@ -147,8 +149,10 @@ jobs:
           DOCKER_BUILD_RECORD_UPLOAD: false
         with:
           context: .
-          build-args: CACHE_BUST=${{ steps.timestamp.outputs.value }}
-          push: true
+          build-args: |
+            CACHE_BUST=${{ steps.timestamp.outputs.value }}
+            SOURCE_DATE_EPOCH=${{ steps.timestamp.outputs.epoch }}
+          outputs: type=registry,rewrite-timestamp=true
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.timestamp.outputs.value }}
           labels: ${{ steps.meta.outputs.labels }}
           platforms: linux/amd64,linux/arm64

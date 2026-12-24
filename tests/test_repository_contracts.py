@@ -83,8 +83,7 @@ def script_boundary_errors(dockerfile: str, dockerignore: str) -> list[str]:
     return errors + ([] if "scripts/ci" in dockerignore.splitlines() else [".dockerignore does not exclude scripts/ci"])
 
 def workflow_step_script(workflow: str, name: str) -> str:
-    marker = f"      - name: {name}\n"
-    block = workflow.split(marker, 1)[1]
+    block = workflow.split(f"      - name: {name}\n", 1)[1]
     body = block.split("        run: |\n", 1)[1]
     return textwrap.dedent(re.split(r"\n\n(?=  [A-Za-z0-9_-]+:|      #|      - name:)", body, maxsplit=1)[0])
 
@@ -106,7 +105,7 @@ class DependencyResolverTest(unittest.TestCase):
         self.output.write_text("", encoding="utf-8")
 
     def _git(self, *args: str) -> None:
-        run("git", *args, cwd=self.repo).check_returncode()
+        run("git", *args, cwd=self.repo, env=self.env).check_returncode()
 
     def _deps(self, *args: str, check: bool = False) -> subprocess.CompletedProcess[str]:
         result = run("scripts/ci/dependencies.sh", *args, cwd=self.repo, env=self.env)
@@ -307,9 +306,8 @@ esac
         amd, arm = manifest["manifests"]
         payload = json.dumps(manifest)
         self.env.update(MANIFEST=payload, EXIT="0")
-        result = self._deps("manifest", image, "latest", check=True)
         expected = f"index={index}\ndigest={DIGEST}\nimage={image}@{DIGEST}\narm64_image={image}@{arm['digest']}\n"
-        self.assertEqual(result.stdout, expected)
+        self.assertEqual(self._deps("manifest", image, "latest", check=True).stdout, expected)
         invalid = ([amd], [amd, arm, amd], [arm, dict(amd, digest="short")], [amd, dict(arm, digest=DIGEST)],
                    [arm, dict(amd, platform={"os": "windows", "architecture": "amd64"})])
         cases = [(json.dumps(dict(manifest, manifests=rows)), "0") for rows in invalid]
@@ -323,8 +321,13 @@ esac
         clock = workflow_step_script(BUILD, "Compute image timestamp")
         write_executable(self.bin / "date", '#!/bin/sh\n[ "$TZ:$1" = "Asia/Shanghai:+%Y%m%d%H%M" ] && echo "$STAMP"\n')
         invalid = ("", "latest", "20261223165", "2026122316589", "202612231658,latest", "202612231658\nlatest")
+        self._git("init", "-q")
+        self._check_step_codes(clock, "STAMP", {"202612231658": 128})
+        self.assertEqual(self.output.read_text(), "")
+        self.env["GIT_COMMITTER_DATE"] = "2001-09-09T09:46:40+08:00"
+        self._git("-c", "user.name=Fixture", "-c", "user.email=fixture", "commit", "--allow-empty", "--no-gpg-sign", "-m", "test")
         self._check_step_codes(clock, "STAMP", dict.fromkeys(invalid, 1) | {"202612231658": 0})
-        self.assertEqual(self.output.read_text(), "value=202612231658\n")
+        self.assertEqual(self.output.read_text(), "epoch=1000000000\ncreated=2001-09-09T09:46:40+08:00\nvalue=202612231658\n")
 
     def test_package_count_workflow_gates(self) -> None:
         rebuild = workflow_step_script(UPDATES, "Rebuild when only Alpine packages moved")
@@ -726,10 +729,7 @@ class RepositoryHygieneTest(unittest.TestCase):
         for command in ("/vaultwarden", "caddy run --config /Caddyfile", "supercronic /crontab"): self.assertIn(command, service)
         entrypoint = (ROOT / "scripts/container/entrypoint.sh").read_text(encoding="utf-8")
         for module in ("filesystem", "config", "restore", "smtp"): self.assertIn(f"/entrypoint/{module}.sh", entrypoint)
-        runtime = "\n".join(
-            (ROOT / path).read_text(encoding="utf-8")
-            for path in ("Dockerfile", "scripts/container/services.sh", "scripts/container/entrypoint.sh")
-        )
+        runtime = "\n".join(((ROOT / "Dockerfile").read_text(encoding="utf-8"), service, entrypoint))
         for forbidden in ("overmind", "tmux", "Procfile", "supervise.sh"): self.assertNotIn(forbidden, runtime)
 
     def test_script_boundary_mutation_detects_ci_copy(self) -> None:

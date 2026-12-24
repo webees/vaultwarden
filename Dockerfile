@@ -19,16 +19,14 @@ WORKDIR /
 
 ARG CACHE_BUST=local
 RUN set -eu; \
-    echo "cache-bust=${CACHE_BUST}"; \
-    date -u +%Y-%m-%dT%H:%M:%SZ; \
     case "$TARGETARCH" in \
         amd64) SUPERCRONIC_SHA256="$SUPERCRONIC_SHA256_amd64" ;; \
         arm64) SUPERCRONIC_SHA256="$SUPERCRONIC_SHA256_arm64" ;; \
         *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
     esac; \
     # The base is pinned, so installed packages need an explicit upgrade.
-    apk --no-cache upgrade; \
-    apk add --no-cache \
+    apk --no-cache --no-logfile upgrade; \
+    apk add --no-cache --no-logfile \
         bash \
         curl \
         su-exec \
