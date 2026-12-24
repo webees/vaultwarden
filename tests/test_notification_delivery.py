@@ -35,13 +35,10 @@ def write_executable(path: Path, body: str) -> None:
 
 def notification_environment(root: Path) -> dict[str, str]:
     write_executable(root / "timeout", 'test "$*" = "-k 5 45 msmtp -t" || exit 98\nshift 3\nexec "$@"\n')
-    write_executable(root / "msmtp", r"""
-cat > "$MESSAGE_FILE"
-printf '%s' "$MAIL_STDERR" >&2
-exit "$MAIL_EXIT"
-""")
+    write_executable(root / "msmtp", 'cat > "$MESSAGE_FILE"\nprintf "%s" "$MAIL_STDERR" >&2\nexit "$MAIL_EXIT"\n')
     write_executable(root / "curl", r"""
 printf '%s\n' "$@" > "$CURL_ARGS_FILE"
+case " $* " in *" --fail "*) ;; *) printf '%s' "${RETRY_BODY:-}" ;; esac
 printf '%b\nHTTP_STATUS=%s\n' "$CURL_BODY" "$CURL_STATUS"
 exit "$CURL_EXIT"
 """)
@@ -94,15 +91,17 @@ class NotificationDeliveryTest(unittest.TestCase):
             self.assertEqual(msg.get_all("To"), [SMTP_TO])
             self.assertEqual(msg.get_payload().strip(), "Notification test")
             curl_args = curl.read_text(encoding="utf-8").splitlines()
-            self.assertTrue(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage" in curl_args)
+            self.assertIn(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage", curl_args)
+            for flag, value in (("--retry", "2"), ("--retry-max-time", "20"), ("-m", "10")):
+                self.assertIn((flag, value), zip(curl_args, curl_args[1:]))
             for field in (f"chat_id={TELEGRAM_CHAT_ID}", f"text={subject}", "disable_web_page_preview=true"):
-                self.assertTrue(("--data-urlencode", field) in zip(curl_args, curl_args[1:]))
+                self.assertIn(("--data-urlencode", field), zip(curl_args, curl_args[1:]))
             self.assertEqual("Notification test passed" in output, expected == 0)
             self.assertEqual("Notification test failed" in output, expected == 1)
             return output
 
     def test_notify_test_delivers_both_channels_and_cleans_scratch_files(self) -> None:
-        output = self.run_notify_test(0, CURL_BODY='{"result":{},"ok":true}')
+        output = self.run_notify_test(0, RETRY_BODY='{"ok":false}', CURL_BODY='{"result":{},"ok":true}')
         self.assertIn("Alert email sent", output)
         self.assertIn("Telegram notification sent", output)
 
@@ -163,12 +162,13 @@ class NotificationDeliveryTest(unittest.TestCase):
         body = f'{{"ok":false,"description":"rejected {TELEGRAM_TOKEN} for {TELEGRAM_CHAT_ID}"}}'
         self.assert_telegram_failure("HTTP 500", CURL_STATUS="500", CURL_BODY=body)
         self.assert_telegram_failure("HTTP 500", CURL_STATUS="500")
+        self.assert_telegram_failure("HTTP 429", CURL_EXIT="22", CURL_STATUS="429", CURL_BODY="")
+        self.assert_telegram_failure("curl exit 22", CURL_EXIT="22")
 
     def test_only_one_top_level_boolean_can_confirm_delivery(self) -> None:
         for body in ('{"ok":false,"result":{"ok":true}}', '{"ok":true,', '{"ok":true,"ok":false}',
                      '{"ok":1}', '{"ok":"true"}', '{"ok":true} extra', ''):
-            with self.subTest(body=body):
-                self.assert_telegram_failure("HTTP 200", CURL_BODY=body)
+            self.assert_telegram_failure("HTTP 200", CURL_BODY=body)
 
 
 class SmtpSinkBindingTest(unittest.TestCase):
