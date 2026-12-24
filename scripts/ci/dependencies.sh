@@ -111,12 +111,14 @@ tools() {
         def checksum($arch):
             "supercronic-linux-\($arch)" as $name | .tag_name as $tag
             | [.assets[] | select(.name == $name)] | select(length == 1) | .[0]
+            | select(.state == "uploaded" and (.size | type == "number" and . > 0 and floor == .))
             | select(.browser_download_url == "https://github.com/aptible/supercronic/releases/download/\($tag)/\($name)")
             | .digest | strings | select(test("^sha256:[0-9a-f]{64}\\z")) | ltrimstr("sha256:");
         select(length == 1) | .[0] | arrays
         | select(all(.[]; type == "array" and length > 0)) | add
-        | map(select(.prerelease == false and .draft == false)
-              | select(.tag_name | strings | test("^v[0-9]+(\\.[0-9]+){1,2}\\z")))
+        | select(all(.[]; (.draft | type) == "boolean" and (.prerelease | type) == "boolean"
+                         and (.tag_name | type == "string" and test("^\\S+\\z"))))
+        | map(select(.prerelease == false and .draft == false and (.tag_name | test("^v[0-9]+(\\.[0-9]+){1,2}\\z"))))
         | group_by(.tag_name | version) | last | select(length == 1) | .[0]
         | select(.assets | type == "array")
         | checksum("amd64") as $amd | checksum("arm64") as $arm | select($amd != $arm)

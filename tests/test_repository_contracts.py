@@ -169,15 +169,13 @@ esac
         self.assertEqual(self.output.read_text(), f"version=1.10.0\ndigest={DIGEST}\n")
         invalid = [dict(release, **flags) for flags in ({"prerelease": True}, {"draft": True}, {"tag_name": "1.9.0"})]
         for bad in [valid * 2, *map(json.dumps, invalid)]:
-            self.env["RELEASE"] = bad
-            self._reject("base", "not an official stable release")
-        self.env["RELEASE"] = valid
+            self._reject("base", "not an official stable release", RELEASE=bad)
         for bad in (dict(page, results=[]), dict(page, count=4), dict(page, next=None), {"results": page["results"]},
                     dict(page, results=page["results"][:1] * 2), {"count": 1, "next": None, "results": [{"name": "0.99.0-alpine"}]}):
-            self.env["PAGE"] = json.dumps(bad)
-            self._reject("base", "Docker Hub")
+            self._reject("base", "Docker Hub", RELEASE=valid, PAGE=json.dumps(bad))
 
-    def _reject(self, command: str, error: str, *args: str) -> None:
+    def _reject(self, command: str, error: str, *args: str, **env: str) -> None:
+        self.env.update(env)
         self.output.write_text("")
         result = self._deps(command, *args)
         self.assertEqual((result.returncode, self.output.read_text()), (1, ""), result.stderr)
@@ -186,16 +184,16 @@ esac
     def test_tools_choose_latest_stable_release_and_hashes_both_architectures(self) -> None:
         def release(tag, hashes="ab", **flags):
             url = f"https://github.com/aptible/supercronic/releases/download/{tag}/supercronic-linux-"
-            assets = [{"name": f"supercronic-linux-{arch}", "digest": "sha256:" + char * 64,
-                       "browser_download_url": url + arch} for arch, char in zip(("amd64", "arm64"), hashes)]
-            return {"tag_name": tag, "prerelease": False, "draft": False, "assets": assets, **flags}
+            assets = [dict(name=f"supercronic-linux-{arch}", digest="sha256:" + char * 64, state="uploaded",
+                           size=123, browser_download_url=url + arch) for arch, char in zip(("amd64", "arm64"), hashes)]
+            return dict(tag_name=tag, prerelease=False, draft=False, assets=assets) | flags
 
         log = self.repo / "timeout-args"
         write_executable(self.bin / "timeout", f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\nshift 3\nexec "$@"\n')
         write_executable(self.bin / "gh", '#!/bin/sh\nprintf "%s\\n" "$RELEASES"\n')
         write_executable(self.bin / "curl", "#!/bin/sh\nexit 18\n")
         latest, current = release("v1.10.0"), release("v1.0.0", "bc")
-        older = [release("v1.9.0"), release("v3.0.0", prerelease=True), {"tag_name": "v4.0.0"}]
+        older = [release("v1.9.0"), release("v3.0.0", prerelease=True), release("v4.0.0", draft=True)]
         for pages, version, hashes in (([older, [latest]], "v1.10.0", "ab"), ([[current]], "v1.0.0", "bc")):
             self.env["RELEASES"] = json.dumps(pages)
             self.output.write_text("")
@@ -203,13 +201,15 @@ esac
             self.assertEqual(self.output.read_text(), f"supercronic_sha_amd64={hashes[0]*64}\n"
                              f"supercronic_sha_arm64={hashes[1]*64}\nsupercronic_version={version}\n")
         self.assertRegex(log.read_text(), r"^-k 2 30 gh api https://api\.github\.com/.*--paginate --slurp")
-        assets = latest["assets"]
-        changes = [{"digest": None}, {"digest": "sha256:short"}, {"digest": DIGEST}, {"browser_download_url": "untrusted"}]
-        invalid = [assets[:1], assets * 2, []] + [[assets[0], {**assets[1], **change}] for change in changes]
+        amd, arm = latest["assets"]
+        changes = [dict(digest=None), dict(digest="sha256:short"), dict(digest=DIGEST), dict(browser_download_url="untrusted"),
+                   dict(state="starter"), dict(size=0), dict(size="1"), dict(size=1.5)]
+        invalid = [[amd], [amd, arm] * 2, [], [dict(amd, state=None), arm]] + [[amd, arm | change] for change in changes]
         for rows in ([release("v0.99.0")], [release("v1.0.0", "ac")], [release("v1.0.0", "ba")], [latest, latest],
-                     *([dict(latest, assets=bad)] for bad in invalid)):
-            self.env["RELEASES"] = json.dumps([rows])
-            self._reject("tools", "Supercronic")
+                     [current, {"tag_name": "v4.0.0"}], [current, dict(latest, tag_name="")],
+                     [current, dict(latest, draft=None)], [current, dict(latest, prerelease="false")],
+                     *([current, dict(latest, assets=bad)] for bad in invalid)):
+            self._reject("tools", "Supercronic", RELEASES=json.dumps([rows]))
 
     def test_network_timeouts_reject_unbounded_values_before_network_calls(self) -> None:
         marker = self.repo / "network-called"
