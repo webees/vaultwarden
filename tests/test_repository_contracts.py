@@ -403,7 +403,7 @@ class RepositoryHygieneTest(unittest.TestCase):
                           ".gitignore", ".github/**", "docs/**", "tests/**", "scripts/ci/**"})
 
     def test_production_and_notification_contracts_fail_closed(self) -> None:
-        script = workflow_step_script(UPDATES, "Verify production release and runtime health")
+        script = workflow_step_script(UPDATES.split("\n  production_audit:\n")[1], "Verify production release and runtime health")
         self.assertIn("OPERATION=verify-production bash scripts/ci/run_fly_operation.sh", script)
         guard = '.Status | ascii_downcase) == "complete"'
         fly = (ROOT / "scripts/ci/run_fly_operation.sh").read_text()
@@ -455,11 +455,8 @@ class RepositoryHygieneTest(unittest.TestCase):
                     "&& 'Nightly cleanup'", "    - cron: '55 */2 * * *'", "    - cron: '17 3 * * *'",
                     "    if: github.event_name != 'schedule' || github.event.schedule == '17 3 * * *'",
                     "scripts/ci/automation_health.py", "build_and_deploy.yml rebuild_check 691200", "dependency_updates.yml check 64800")
-        def missing(workflow):
-            return [rule for rule in required if rule not in workflow]
-        self.assertEqual(missing(CLEANUP), [])
         for rule in required:
-            self.assertIn(rule, missing(CLEANUP.replace(rule, "")))
+            self.assertIn(rule, CLEANUP)
         self.assertLess(publish.index("id: guard"), publish.index("Promote the verified image"))
         self.assertIn("if: steps.guard.outputs.promote == 'true'", publish)
         self.assertIn("promote: ${{ steps.guard.outputs.promote }}", publish)
@@ -515,21 +512,23 @@ class RepositoryHygieneTest(unittest.TestCase):
         for changes in (dict(name="deploy"), dict(run_id=13), dict(run_id=12.0), dict(status="queued"), dict(conclusion="")):
             check(None, tasks=[jobs[0], dict(jobs[1], **changes), jobs[2]])
 
-    def test_merged_dependency_does_not_dispatch_a_duplicate_build(self) -> None:
-        query, dispatch = 'actions/runs?head_sha=${merge_sha}&event=push&per_page=20', "timeout 60 gh workflow run build_and_deploy.yml"
-        self.assertLess(UPDATES.index(query), UPDATES.index(dispatch))
-        for expected in ("actions/workflows/validate.yml/runs?event=pull_request", "reported a change but no tracked file changed",
-                         "refusing unexpected dependency path", "production_audit:", "verify-production"):
-            self.assertIn(expected, UPDATES)
+    def test_staged_dependency_paths(self) -> None:
+        step = workflow_step_script(UPDATES, "Open the dependency PR")
+        guard = step.split("git add Dockerfile config/cloudflare_ips.caddy\n")[1].split("git commit -m")[0]
+        git = 'git() { [[ $* == "diff --cached --no-renames --name-only" ]] || exit 99; echo "$FILES"; return "$RC"; }'
+        script = step.split('branch="', 1)[0] + git + "\n" + guard
+        ranges = "config/cloudflare_ips.caddy"
+        for files, rc, expected in (("Dockerfile", 128, 128), ("", 0, 1), ("Dockerfile", 0, 0), (ranges, 0, 0),
+                                    ("Dockerfile\n" + ranges, 0, 0), ("Dockerfile\nother", 0, 1), ("other\n" + ranges, 0, 1)):
+            self.assertEqual(run("bash", "-c", script, env=dict(FILES=files, RC=str(rc))).returncode, expected, files)
+
+    def test_dependency_merge_waits_fail_fast_only_on_required_check(self) -> None:
         for expected in ('INDEX_DIGEST: ${{ steps.publish.outputs.digest }}', 'grep -Fxq "index=$INDEX_DIGEST" <<< "$record"',
                          "DOCKER_BUILD_RECORD_UPLOAD: false"):
             self.assertIn(expected, BUILD)
         self.assertIn("github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success'", UPDATES)
-
-    def test_dependency_merge_waits_fail_fast_only_on_required_check(self) -> None:
         merge = workflow_step_script(UPDATES, "Build and deploy after the merge")
         release = workflow_step_script(UPDATES, "Release the held validate run")
-        self.assertIn('git push --force-with-lease="$ref:$lease"', workflow_step_script(UPDATES, "Open the dependency PR"))
         head, commit = "a" * 40, "b" * 40
         passed = {"name": "validate", "status": "COMPLETED", "conclusion": "SUCCESS"}
         failed = {**passed, "conclusion": "FAILURE"}
@@ -540,16 +539,17 @@ class RepositoryHygieneTest(unittest.TestCase):
         timeout() { case "$*" in
             *"gh pr view "*) echo "$PR" ;;
             *"/approve") echo "approved ${!#}" >&2 ;;
-            *"/actions/"*) if (( SECONDS < READY )); then echo '{"total_count":0,"workflow_runs":[]}'; else echo "$RUNS"; fi ;;
+            *"/actions/runs?head_sha=$COMMIT&event=push&per_page=20"*|*"/actions/workflows/validate.yml/runs?event=pull_request"*)
+                if (( SECONDS < READY )); then echo '{"total_count":0,"workflow_runs":[]}'; else echo "$RUNS"; fi ;;
             *"/git/ref/heads/main"*) echo "$TIP" ;;
-            *"gh workflow run "*) echo dispatched >&2 ;;
+            "60 gh workflow run build_and_deploy.yml "*) echo dispatched >&2 ;;
             *) exit 99 ;;
         esac; }
         '''
         def probe(pr=merged, runs=(), tip=commit, script=merge, ready=0):
             page = runs if isinstance(runs, (str, dict)) else dict(total_count=len(runs or ()), workflow_runs=runs)
             env = {"PATH": os.environ["PATH"], "GITHUB_REPOSITORY": "owner/repo", "NUMBER": "1", "SHA": head,
-                   "HEAD_SHA": head, "TIP": tip, "PR": json.dumps(pr), "MERGED": json.dumps(merged),
+                   "HEAD_SHA": head, "COMMIT": commit, "TIP": tip, "PR": json.dumps(pr), "MERGED": json.dumps(merged),
                    "RUNS": page if isinstance(page, str) else json.dumps(page), "READY": str(ready)}
             result = run("/bin/bash", "-c", stub + script, env=env)
             self.assertNotIn(result.returncode, (99, 127), result.stderr)
@@ -619,7 +619,7 @@ class RepositoryHygieneTest(unittest.TestCase):
             stub = '''set -euo pipefail
 branch=deps/upstream ref=refs/heads/deps/upstream title=test body_file=unused
 timeout() { case "$2 $3 $4" in
-    "git push "*) echo push >&2; [[ -z $lease ]] || PAGES=$AFTER ;;
+    "git push --force-with-lease=$ref:$lease") echo push >&2; [[ -z $lease ]] || PAGES=$AFTER ;;
     "gh pr create") echo create >&2; PAGES=$AFTER ;;
     "gh pr "*) echo "$4 $5" >&2 ;;
     "gh api "*) printf '%s' "$PAGES" ;;

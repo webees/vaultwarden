@@ -33,12 +33,11 @@ jobs:
 
       - name: Shell and Python scripts
         run: |
+          set -eo pipefail
           timeout 120 sudo apt-get update -qq
           timeout 120 sudo apt-get install -y -qq shellcheck
-          mapfile -d '' shell_files < <(find scripts -type f -name '*.sh' -print0)
-          shellcheck "${shell_files[@]}"
-          mapfile -d '' python_files < <(find scripts -type f -name '*.py' -print0)
-          python3 -m py_compile "${python_files[@]}" tests/*.py
+          find scripts -type f -name '*.sh' -print0 | xargs -0 shellcheck
+          find scripts -type f -name '*.py' -print0 | xargs -0 python3 -m py_compile tests/*.py
           python3 -IB -m unittest discover -s tests -p 'test_*.py'
 
       - name: Check GitHub YAML and fly.toml syntax

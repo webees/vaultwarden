@@ -213,6 +213,10 @@ Use [isolated test discovery](../CONTRIBUTING.md#scripts-and-unit-tests). Import
 Restore `sys.path` after use. In `1180192` and `0b62eb3`, an installed `tests` package could hide
 local helpers.
 
+In `ca36bbd` and `7d1a55d`, Bash process substitution hid failures while listing scripts or staged files.
+Propagate discovery errors through `pipefail` or a checked assignment. Disable rename detection when
+checking staged paths so both sides must be allowed.
+
 ### Actions Cleanup
 
 Keep retention in [GHCR Cleanup](../.github/workflows/ghcr_cleanup.yml). In `83b90b9` two workflows
