@@ -1,9 +1,9 @@
 # Recurring Engineering Decisions
 
 For a live incident, start with [troubleshooting](../README.md#troubleshooting) or a
-[restore drill](../README.md#restore-drill). For a code change, find the relevant decision below.
-The **authority** is the code that enforces the rule. A **mutation control** deliberately breaks a
-copy of that code to confirm the regression test catches the defect.
+[restore drill](../README.md#restore-drill). Use the table to find the rule behind a failure.
+**Authority** links to the code that enforces the rule. **Mutation control** names the test
+that must catch a deliberate change to a copy of that code.
 
 | Symptom | Start here |
 | --- | --- |
@@ -262,9 +262,18 @@ zero updates. [Repository tests](../tests/test_repository_contracts.py) cover tr
 
 ### Dependabot Auto-Merge Trust
 
-Validate each hunk against the trusted base and merge only the reviewed head. After `7bc1c48` and
-`f91bbc3`, path checks still allowed unrelated changes. [Pin tests](../tests/test_action_pin_update.py)
-reject mixed edits, partial patches and changed actions.
+If automatic merge stops, check the [validation step](../.github/workflows/dependency_updates.yml)
+before retrying. It runs the [validator](../scripts/ci/validate_action_pin_update.py) from the trusted base.
+
+1. Match the open Dependabot PR to the event's base and head. Count each workflow file once
+   and compare the total with GitHub's file count.
+2. Check the line counts and positions in each diff hunk. Only the commit SHA and version
+   comment may change. Keep the same action, indentation and position.
+3. Request automatic merge for the reviewed head. Branch protection still applies.
+
+After `7bc1c48` and `f91bbc3`, path checks allowed unrelated edits. At `ddfbf68`, a missing page
+or a step moved past unchanged lines could still pass. [Pin tests](../tests/test_action_pin_update.py)
+cover both cases, truncated patches and changes to the PR during validation.
 
 ### Public Repository Event Policy
 
