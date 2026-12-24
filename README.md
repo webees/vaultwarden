@@ -7,8 +7,9 @@ Encrypted off-volume backups support recovery, but a Machine or volume failure i
 
 ## Setup
 
-Enable Actions in your fork. Sign in with the Fly CLI. Use one Bash session at the repository root.
-Size the [volume](fly.toml) for live data, a SQLite copy and a staged restore. The example uses 1 GB.
+**1. Prepare.** Fork this repository, enable Actions, sign in with `fly auth login`, and open Bash at the root. Keep this shell for later steps.
+
+**2. Create the app.** Size the [volume](fly.toml) for live data, a SQLite copy and staged restores. This example uses 1 GB.
 
 ```bash
 read -r -p 'Fly app name: ' FLY_APP &&
@@ -17,7 +18,7 @@ read -r -p 'Fly app name: ' FLY_APP &&
   (umask 077 && cp -n .env.example .env)
 ```
 
-Edit your private `.env`. Replace the [examples](.env.example) and remove unused settings, including sample mail credentials.
+**3. Configure `.env`.** Replace the [examples](.env.example), remove unused settings and keep the file private.
 
 | Setting | What to supply |
 | --- | --- |
@@ -27,24 +28,22 @@ Edit your private `.env`. Replace the [examples](.env.example) and remove unused
 | `RESTIC_PASSWORD` | A unique passphrase. Keep a separate offline copy for recovery. |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Credentials for the S3-compatible repository. Keep them out of the URL. |
 
-Keep `SIGNUPS_ALLOWED=false` to disable signups. [Protect the admin page](SECURITY.md#request-boundary).
+**4. Restrict access.** Keep `SIGNUPS_ALLOWED=false`. Before using `/admin`, [protect it with Cloudflare Access](SECURITY.md#request-boundary).
 
 ## Deploy
 
 1. Import runtime secrets into Fly with `fly secrets import --app "$FLY_APP" < .env`.
 2. Set the Actions secrets `FLY_APP` (app name) and `FLY_API_TOKEN` (app-scoped deploy token) in your fork.
-3. Run [Build and Deploy](.github/workflows/build_and_deploy.yml) on `main`. It checks amd64 and arm64,
-   smoke-tests amd64, promotes `latest` and verifies the release, health and deployed amd64 digest.
+3. Run [Build and Deploy](.github/workflows/build_and_deploy.yml) on `main`. It checks amd64 and arm64, tests amd64, promotes `latest` and verifies Fly health and the deployed digest.
 4. Set `HOST` to your DNS name. Run `fly certs add "$HOST" --app "$FLY_APP"` and follow Fly's DNS instructions.
 5. Run `fly checks list --app "$FLY_APP"` for `/alive`. Separately, open the site and [check backups](#check-a-backup).
 
-[Manual Signup](.github/workflows/manual_signup.yml) on `main` opens registration with `enabled`.
-**Run it again with `disabled` to close registration.** There is no timer.
+[Manual Signup](.github/workflows/manual_signup.yml) on `main` opens registration with `enabled`. **Run it again with `disabled` to close it.** There is no timer.
 
 ### Image rollback
 
-**Rollback preserves migrations.** Choose a verified release compatible with the database and `fly.toml`.
-[Cleanup](.github/workflows/ghcr_cleanup.yml) expires `YYYYMMDDHHmm` tags (Shanghai time) after 30 days.
+**Database migrations persist after rollback.** Choose a release compatible with the current schema and `fly.toml`.
+[Cleanup](.github/workflows/ghcr_cleanup.yml) expires `YYYYMMDDHHmm` tags (Shanghai time) after 30 days. To restore data, use [in-place recovery](#in-place-recovery).
 
 ```bash
 fly releases --image --app "$FLY_APP" &&
@@ -59,7 +58,7 @@ fly releases --image --app "$FLY_APP" &&
 | --- | --- | --- |
 | Hourly at :17 | `/restic.sh backup` | Copies SQLite, creates a snapshot, checks the repository and prunes old snapshots. |
 | Hourly at :35 | `/restic.sh check-disk` | Alerts when `/data` reaches the usage threshold. |
-| Hourly at :45 | `/restic.sh check-freshness` | Checks the backup state and age. |
+| Hourly at :45 | `/restic.sh check-freshness` | Checks the status marker and age of the last successful backup. |
 | First of each month at 03:30 | `/restic.sh verify` | Checks repository metadata and reads a sample of stored data. |
 | First of each month at 04:30 | `/restic.sh restore-test` | Restores the latest snapshot and starts an isolated Vaultwarden process. |
 
@@ -67,26 +66,28 @@ fly releases --image --app "$FLY_APP" &&
 
 Connect with `fly ssh console --app "$FLY_APP"`. Run these commands **on the Machine**.
 
-| Question | Command | What to look for |
+**Check the latest attempt first.** Freshness can pass after a failure if an earlier backup is still recent.
+
+| Check | Command | What it tells you |
 | --- | --- | --- |
-| Did the last backup succeed? | `cat /data/backup-status.txt` | `state=ok` includes checks, prune and log cleanup. Read `last_success` as Unix seconds. |
-| Is the backup recent? | `/restic.sh check-freshness` | A recent success can mask a later failure. New instances get a startup grace period. |
-| Which snapshots exist? | `/restic.sh snapshots` | Note the ID and time. Prune can fail after a snapshot is saved. |
+| Latest attempt | `cat /data/backup-status.txt` | `state=ok` includes checks, prune and log cleanup. On failure, read `message`. The previous `last_success` stays in Unix seconds. |
+| Backup age | `/restic.sh check-freshness` | Checks local status and age against `BACKUP_MAX_AGE`. New instances get that long for the first backup. A failed first attempt alerts immediately. |
+| Snapshot inventory | `/restic.sh snapshots` | Queries the repository for IDs and times. Prune can fail after a snapshot was saved. |
 
 Restic saves `backup.bak` (checked SQLite copy), keys, attachments, sends and any `config.json`.
-It skips live SQLite files and sidecars, icon cache, logs, status and restore staging.
+It skips live SQLite files, sidecars, icon cache, logs, status and restore staging.
 Restic keeps 24 hourly, 7 daily, 4 weekly, 3 monthly and 3 yearly snapshots.
 
 ### Restore drill
 
-Run `/restic.sh restore-test` on the Machine. It checks the key and database, then boots an isolated vault.
+Run `/restic.sh restore-test` on the Machine. It leaves the live vault unchanged, checks the key and database, then boots an isolated vault.
 It defaults to the latest snapshot. Append a unique ID (8 to 64 hex digits) to test another snapshot.
 Allow the snapshot size plus 20% and 64 MiB in `/tmp` for a drill or `/data` for in-place recovery.
 
 ### In-place recovery
 
 > [!WARNING]
-> The next restart applies staged files, including the database. You can lose writes made after the snapshot.
+> Staging leaves live files unchanged. The next restart replaces the database. Writes made after the snapshot will be lost.
 > Preserve the current data first. Use one Machine and the same explicit snapshot ID for both steps.
 
 Exit SSH. Run this block **on your computer**. Pause writes after the drill, before typing `RESTORE`.
@@ -119,8 +120,8 @@ If startup fails, preserve `restore-pending` and `restore-staging`. Check `fly l
 
 ### Operations and alerts
 
-[Dependency Updates](.github/workflows/dependency_updates.yml) checks freshness every two hours and
-after successful builds on `main`. Run `verify-production` to check schedules and compare Fly with `latest`.
+[Dependency Updates](.github/workflows/dependency_updates.yml) checks freshness every two hours and after successful builds on `main`.
+Run `verify-production` to check schedules and compare Fly with `latest`.
 
 - Telegram reports failures. SMTP can email the log if `verify`, `restore-test` or `restore` fails.
 - Set `HEALTHCHECK_URL` for backup and maintenance pings. Alert on missed pings and `/fail` independently of Fly's `/alive` probe.
@@ -146,5 +147,4 @@ after successful builds on `main`. Run `verify-production` to check schedules an
 
 ## License
 
-[MIT + NO CLAUDE License](LICENSE) (MITNC-1.0) excludes the parties defined in Section 2.
-Packaged components retain their upstream licenses.
+[MIT + NO CLAUDE License](LICENSE) (MITNC-1.0) excludes the parties defined in Section 2. Packaged components retain their upstream licenses.

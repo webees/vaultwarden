@@ -19,24 +19,24 @@ address checks, backups, restores, notifications and tests. It excludes older im
 
 ### Request boundary
 
-Fly terminates HTTPS. [Caddy](config/Caddyfile) checks `CADDY_DOMAINS` on every route except `/alive`.
-A passing Fly probe confirms the service responds. Check the public hostname and
-[backup status](README.md#check-a-backup) separately.
+Fly terminates HTTPS and forwards HTTP to [Caddy](config/Caddyfile). Caddy checks the host against
+`CADDY_DOMAINS` except on `/alive`. A passing probe confirms that route responds. Check public access
+and [backup status](README.md#check-a-backup) separately.
 
 **Protect both `/admin` and `/admin/*` with Cloudflare Access.** Restrict access to administrators.
 Keep a strong, independent Vaultwarden `ADMIN_TOKEN`.
 
-| Layer | What it checks on admin routes |
+| Layer | Boundary on admin routes |
 | --- | --- |
-| Cloudflare Access | Authenticates the user and enforces your access policy. |
-| Caddy | Checks the [source range](config/cloudflare_ips.caddy) and presence of `Cf-Access-Jwt-Assertion`. It does not verify the signature or claims. |
-| Vaultwarden | Checks the admin token when you sign in. |
+| Cloudflare Access | Authenticates the user and enforces the access policy at the edge. |
+| Caddy | Checks the [source range](config/cloudflare_ips.caddy) and presence of `Cf-Access-Jwt-Assertion`. It does not validate the JWT signature or claims. |
+| Vaultwarden | Checks `ADMIN_TOKEN` when you sign in to the admin page. |
 
-For client addresses, Caddy uses `CF-Connecting-IP` on Cloudflare requests and `Fly-Client-IP` on direct traffic.
+Caddy trusts `CF-Connecting-IP` only from listed Cloudflare ranges and uses `Fly-Client-IP` for direct traffic.
 
 ### Configuration and secrets
 
-**A saved setting can override a Fly secret.** Check startup warnings for `admin_token`,
+**Saved settings override Fly secrets.** Check startup warnings for `admin_token`,
 `signups_allowed` and `smtp_*`. Remove conflicting keys from `/data/config.json` and restart.
 [Manual Signup](.github/workflows/manual_signup.yml) stops if it cannot confirm that the environment controls registration.
 
@@ -49,5 +49,5 @@ For client addresses, Caddy uses `CF-Connecting-IP` on Cloudflare requests and `
 - **Startup.** The [entrypoint](scripts/container/entrypoint.sh) runs as root to prepare the volume and mail settings.
   It sets `/data` directories to `0700` and regular files to `0600`. Services run as `vaultwarden`.
 - **Snapshots.** Restrict access to restored data. It can contain private keys and `config.json`.
-- **Logs.** Caddy strips selected headers, the referrer and query values. Paths and other metadata
-  can remain. Restrict access to logs and [maintenance email](README.md#operations-and-alerts).
+- **Logs.** Caddy removes selected request headers, the referrer and query strings. Paths and other metadata can remain.
+  Restrict access to logs and [maintenance email](README.md#operations-and-alerts).

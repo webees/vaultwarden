@@ -16,8 +16,16 @@ scripts into the image. [.dockerignore](.dockerignore) excludes CI scripts, docu
 
 ## Required Checks
 
-Run both blocks in Bash from the repository root. For a shallow clone, run `git fetch --unshallow`
-first. If the history check exceeds 32 MiB, investigate the input before retrying.
+Run both command blocks below in Bash from the repository root. The performance benchmark runs locally.
+
+| When | What runs |
+| --- | --- |
+| Every [Validate](.github/workflows/validate.yml) run | Script checks, unit tests, YAML and TOML parsing, actionlint and a clean working tree check. |
+| PR or manual validation | Also builds the image, runs smoke tests and checks startup with and without SMTP. |
+| Push to `main` | [Build and Deploy](.github/workflows/build_and_deploy.yml) handles image builds for runtime changes. Docs, tests and CI changes alone skip deployment. |
+
+For a shallow clone, run `git fetch --unshallow` first. If the history check exceeds 32 MiB,
+investigate the input before retrying.
 
 ### Scripts and unit tests
 
@@ -42,9 +50,12 @@ docker build --tag vaultwarden:local . &&
   TMPDIR=/tmp python3 -IB tests/performance.py vaultwarden:local
 ```
 
-For a same-host comparison, append `--write-baseline` and a fresh path under `/tmp` to the
-reference run. Pass `--baseline` with that path to the candidate. Use the same sample count.
-Compare medians and check each budget.
+Compare images on the same host with the same `--samples` value.
+
+1. Benchmark the reference image, adding `--write-baseline` and a fresh path under `/tmp`
+   to save its medians.
+2. Benchmark the candidate image with `--baseline` and that path.
+3. Compare the reported medians and check each time and memory budget.
 
 ## Pull Requests
 
@@ -54,7 +65,7 @@ Compare medians and check each budget.
 3. Check commands, defaults, paths and permissions. Exclude secrets, deployment details, private logs,
    generated files and unrelated changes.
 4. Address feedback in follow-up commits. Wait for [Validate](.github/workflows/validate.yml) on the
-   latest commit. PR runs build the image and test startup with and without SMTP.
+   latest commit.
 
 ## Automated updates
 
