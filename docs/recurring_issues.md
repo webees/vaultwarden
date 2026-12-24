@@ -367,3 +367,7 @@ success, transport failures and redaction separately.
 In `b9b972d`, log truncation could hide a valid Telegram reply or accept a malformed suffix.
 Check the entire body up to 64 KiB. Reserve 16 bytes for the HTTP trailer, one optional newline
 and one overflow byte.
+
+`a74061e` kept HTTP error bodies for diagnostics. In `947ffe1` a retry could concatenate one with a
+successful reply. Use `curl --fail` to omit error bodies. Report the final HTTP status for exit 22.
+Keep other transport failures distinct.
