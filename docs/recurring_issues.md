@@ -261,6 +261,13 @@ that ordinary PRs skip the privileged job. Check the next Dependabot PR separate
 
 ### Scheduled Automation Convergence
 
+In `8d8a228`, checking authors and branches separately could close unrelated PRs. Only close
+open, non-draft PRs from this repository into `main` after 30 inactive days. Validate every page
+before commenting or closing.
+
+Match GitHub Actions to `deps/upstream` and Dependabot to `dependabot/github_actions/`.
+The [repository tests](../tests/test_repository_contracts.py) cover mixed identities, forks and malformed pages.
+
 Only scheduled runs on `main` prove that a schedule fired. A manual recovery can restore service,
 but cannot supply that evidence. Check each target independently.
 

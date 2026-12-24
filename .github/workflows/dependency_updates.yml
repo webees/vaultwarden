@@ -73,19 +73,23 @@ jobs:
           MAX_AGE_SECONDS: 2592000
         run: |
           set -euo pipefail
-          [[ "$MAX_AGE_SECONDS" =~ ^[1-9][0-9]*$ ]] || { echo "invalid bot PR age limit" >&2; exit 1; }
-          pulls="$(timeout 60 gh api --paginate --slurp \
-            "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100")"
-          numbers="$(jq -r --argjson max_age "$MAX_AGE_SECONDS" '
-            [ .[][]?
-              | select(.user.login == "dependabot[bot]" or .user.login == "github-actions[bot]")
-              | select((.head.ref | startswith("dependabot/")) or .head.ref == "deps/upstream")
-              | select((now - (.updated_at | fromdateiso8601)) >= $max_age)
-              | .number
-            ] | unique | .[0:20][]
-          ' <<< "$pulls")"
+          numbers="$(timeout 60 gh api --paginate --slurp \
+            "repos/${GITHUB_REPOSITORY}/pulls?state=open&per_page=100" |
+            jq -ser --arg repo "$GITHUB_REPOSITORY" --argjson age "$MAX_AGE_SECONDS" '
+              def managed:
+                .state == "open" and .draft == false and .base.ref == "main" and .head.repo.full_name == $repo and
+                ((.user.login == "github-actions[bot]" and .head.ref == "deps/upstream") or
+                 (.user.login == "dependabot[bot]" and (.head.ref | test("^dependabot/github_actions/.+"))));
+              def stale:
+                .updated_at as $stamp | ($stamp | fromdateiso8601) as $time
+                | if ($time | todateiso8601) == $stamp then now - $time >= $age else error("invalid PR date") end;
+              select(($age | type == "number" and . > 0 and floor == .) and length == 1) | .[0]
+              | select(type == "array" and length > 0 and all(.[]; type == "array"))
+              | map(.[]) | select(all(.[]; .number | type == "number" and . > 0 and . < 9007199254740992 and floor == .))
+              | select(length == (unique_by(.number) | length))
+              | map(select(managed and stale) | .number) | sort | .[:20] | join(" ")
+            ')"
           for number in $numbers; do
-            [[ "$number" =~ ^[1-9][0-9]*$ ]] || { echo "invalid bot PR number" >&2; exit 1; }
             timeout 30 gh pr comment "$number" --repo "$GITHUB_REPOSITORY" \
               --body "Closing this stale automated pull request. The update will be regenerated if it is still applicable."
             timeout 60 gh pr close "$number" --repo "$GITHUB_REPOSITORY" --delete-branch
