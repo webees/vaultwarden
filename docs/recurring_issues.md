@@ -1,18 +1,22 @@
 # Recurring Engineering Decisions
 
-Find the symptom below. For live recovery, use the [operator guide](../README.md#backup-and-restore).
-For code changes, follow each decision to its implementation and regression test. A mutation
-control checks that the test fails when a copy of the implementation is deliberately broken.
+For a live incident, start with [troubleshooting](../README.md#troubleshooting) or a
+[restore drill](../README.md#restore-drill). For a code change, find the relevant decision below.
+The **authority** is the code that enforces the rule. A **mutation control** deliberately breaks a
+copy of that code to confirm the regression test catches the defect.
 
-| Symptom | Where to look |
+| Symptom | Start here |
 | --- | --- |
-| Missing logs, stale status or a failed restore | [Log limits](#bounded-diagnostics), [locks and restarts](#state-and-process-supervision), [restore isolation](#restore-isolation) |
-| Invalid host or incorrect client address | [Address validation](#one-address-policy), [Cloudflare ranges](#cloudflare-ranges) |
-| A check hangs or passes unexpectedly | [Timeouts](#outbound-network-bounds), [container tests](#runtime-harness-lifecycle), [test discovery](#test-discovery) |
+| Backup failed or never finished | [Locks and restarts](#state-and-process-supervision), [log limits](#bounded-diagnostics) |
+| Snapshot missing or restore failed | [Restore isolation](#restore-isolation) |
+| Host rejected or client IP incorrect | [Address validation](#one-address-policy), [proxy ranges](#cloudflare-ranges) |
+| Notification failed or arrived twice | [Alert delivery](#alert-delivery) |
+| Job missing or repeated | [Schedule deadlines and exit codes](#scheduled-automation-convergence) |
+| Dependency PR stalled | [PR ownership](#dependency-pr-ownership), [Dependabot](#dependabot-auto-merge-trust), [event policy](#public-repository-event-policy) |
+| Upstream change produced no build | [Releases](#upstream-releases), [Alpine](#published-package-probe), [build triggers](#documentation-only-commits-stay-outside-production-builds) |
+| Image digest differs | [Promotion](#image-promotion), [reproducing a digest](#reproduce-a-platform-digest) |
 | Unexpected files or sensitive data | [History](#privacy-and-public-history), [image contents](#script-boundary), [cleanup](#actions-cleanup) |
-| A dependency PR stalls | [PR checks](#scheduled-automation-convergence), [Dependabot](#dependabot-auto-merge-trust), [event policy](#public-repository-event-policy) |
-| An upstream change produces no build | [Releases](#upstream-releases), [Alpine](#published-package-probe), [build triggers](#documentation-only-commits-stay-outside-production-builds) |
-| Repeated jobs, missing alerts or release delays | [Schedules](#scheduled-automation-convergence), [promotion](#image-promotion), [alerts](#alert-delivery) |
+| Test hung or passed unexpectedly | [Timeouts](#outbound-network-bounds), [container tests](#runtime-harness-lifecycle), [test discovery](#test-discovery) |
 
 ## Target-Mode Prompt
 
@@ -264,7 +268,7 @@ Run `47903544933` failed before startup. After a move or fork, check the `pull_r
 for [Dependency Updates](../.github/workflows/dependency_updates.yml). Limit job permissions. Verify
 that ordinary PRs skip the privileged job. Check the next Dependabot PR separately.
 
-### Scheduled Automation Convergence
+### Dependency PR Ownership
 
 In `8d8a228`, checking authors and branches separately could close unrelated PRs. Only close
 open, non-draft PRs from this repository into `main` after 30 inactive days. Validate every page
@@ -280,8 +284,10 @@ revision before editing.
 Create a PR only when both branch and PR are absent. If a push succeeds but creation fails, inspect
 the branch history and any closed PR before retrying. The updater leaves an unclaimed branch untouched.
 
-For a missing job, filter Actions by `schedule` on `main`. Check the run title and job together.
-A manual recovery can restore service, but only a scheduled run proves the schedule fired.
+### Scheduled Automation Convergence
+
+Filter Actions by `schedule` on `main`. Match the title and job below. A manual recovery cannot
+prove the schedule fired. Measure age from the last completed run's `created_at`, including queue time.
 
 | Run title | Job to inspect | Maximum age |
 | --- | --- | --- |
@@ -290,14 +296,18 @@ A manual recovery can restore service, but only a scheduled run proves the sched
 | Nightly cleanup | `cleanup` | 48 hours |
 | Build and Deploy | `rebuild_check` | 8 days |
 
-Check each target independently. Interpret [automation_health.py](../scripts/ci/automation_health.py) exit codes as follows.
+The watchdog can restart stale builds and dependency checks. Weekly builds can restart cleanup.
+The production audit checks both cleanup jobs without restarting them. Read
+[automation_health.py](../scripts/ci/automation_health.py) results separately for each target.
 
 | Exit | Meaning | Response |
 | --- | --- | --- |
 | `0` | The scheduled job passed within its deadline. | Continue. |
 | `1` | Evidence is invalid, incomplete or otherwise unhealthy. | Fail the monitor and investigate. |
 | `3` | The schedule is stale and eligible for recovery. | Allow one dispatch per stale interval. |
-| `4` | A recent run failed and any required alert succeeded. | Leave reporting to the responsible workflow. |
+| `4` | A recent run failed with verified job results. | The audit reports cleanup and watchdog failures. Other targets report their own. |
+
+#### Avoid duplicate work and alerts
 
 - **PR validation.** Run `50995834418` turned one failure into repeated alerts. Stop waiting on a
   failed required check, closed PR or changed head. At `57759e0` tests missed swapped exit codes.
@@ -318,17 +328,6 @@ Check each target independently. Interpret [automation_health.py](../scripts/ci/
 
 ### Image Promotion
 
-The Shanghai build minute sets the tag and package cache key. The commit time sets the OCI
-creation label and `SOURCE_DATE_EPOCH`. BuildKit caps newer file times with `rewrite-timestamp`.
-Keep APK transaction logs in CI.
-
-To reproduce a platform digest, use `git -c tar.umask=0022 archive --format=tar "$revision"`
-as the build context. Git's default archive permissions allow group writes, changing both
-`COPY` layers even when file contents match.
-
-Reuse the release's BuildKit version, platform, labels, timestamp tag and Alpine packages.
-Across days, check account creation dates before attributing a mismatch to source changes.
-
 1. **Publish one timestamp.** Run `40985898001` left an unverified image. After `f47a69d` extra tags
    still passed. Push only a 12-digit Shanghai timestamp. Use metadata for labels. Check invalid
    tags with `test_image_timestamp` and verify the write by reading it back.
@@ -340,6 +339,19 @@ Across days, check account creation dates before attributing a mismatch to sourc
 
 Update `test_build_order_requires_complete_evidence` alongside the promotion guard.
 
+#### Reproduce a platform digest
+
+The Shanghai build minute sets the tag and package cache key. The commit time sets the OCI
+creation label and `SOURCE_DATE_EPOCH`. BuildKit caps newer file times with `rewrite-timestamp`.
+Keep APK transaction logs in CI.
+
+To reproduce a platform digest, use `git -c tar.umask=0022 archive --format=tar "$revision"`
+as the build context. Git's default archive permissions allow group writes, changing both
+`COPY` layers even when file contents match.
+
+Reuse the release's BuildKit version, platform, labels, timestamp tag and Alpine packages.
+Across days, check account creation dates before attributing a mismatch to source changes.
+
 ### Documentation-only commits stay outside production builds
 
 Exclude docs, CI scripts and tests from [build triggers](../.github/workflows/build_and_deploy.yml).
@@ -347,27 +359,25 @@ Keep runtime inputs and `fly.toml` included. Repository tests remove an ignored 
 
 ### Alert Delivery
 
-In `7164a6c`, `notify-test` sent an empty log before its first entry. Checking mail arguments
-missed the empty body. `restic.sh:notify_rare` sends the operation label before the bounded log
-and records only the mailer's exit status.
+#### Email
 
-`tests/runtime_smoke.py:check_smtp_delivery` checks the envelope, headers and body over STARTTLS
-for a test and a failed maintenance task.
+[notify_rare](../scripts/container/restic.sh) sends the operation name before the bounded log.
+Record only the mailer's exit status. In `7164a6c`, checking arguments missed an empty test email
+because the log had no entries yet.
 
-The test sink accepted unauthenticated mail in `be5aca2`. In `079d50b`, converting addresses to sets
-hid duplicate recipients.
+- [Container tests](../tests/runtime_smoke.py) check the envelope, headers and body over STARTTLS
+  for both `notify-test` and a failed maintenance task.
+- [SmtpSinkBindingTest](../tests/test_notification_delivery.py) checks rejection, retry and reset.
+  Require a synthetic login after TLS and each address exactly once in the envelope and in one
+  `To` header, in any order. The sink accepted unauthenticated mail in `be5aca2`. Converting
+  addresses to sets hid duplicates in `079d50b`.
 
-Require the synthetic login after TLS. Each address must appear once in the envelope and once in
-a single `To` header, in any order. `SmtpSinkBindingTest` checks rejection, retry and envelope reset.
+#### Telegram
 
-Run `40983432496` corrupted JSON by masking an identifier before parsing. Require HTTP 200 and a
-true top-level boolean on the raw response. Never print a raw response. Test malformed and nested
-success, transport failures and redaction separately.
+[Delivery tests](../tests/test_notification_delivery.py) cover three independent failure modes.
 
-In `b9b972d`, log truncation could hide a valid Telegram reply or accept a malformed suffix.
-Check the entire body up to 64 KiB. Reserve 16 bytes for the HTTP trailer, one optional newline
-and one overflow byte.
-
-`a74061e` kept HTTP error bodies for diagnostics. In `947ffe1` a retry could concatenate one with a
-successful reply. Use `curl --fail` to omit error bodies. Report the final HTTP status for exit 22.
-Keep other transport failures distinct.
+| Symptom | Rule | Evidence |
+| --- | --- | --- |
+| Masking breaks valid JSON | Parse before redacting. Require HTTP 200 and exactly one top-level `"ok": true`. Never log the response. | Run `40983432496` |
+| Log limits change the result | Check the full body up to 64 KiB. Reserve 16 bytes for the HTTP trailer, optional newline and overflow detection. | `b9b972d` |
+| Successful retry reported as a failure | Use `curl --fail` to discard earlier HTTP error bodies. Report the final HTTP status for exit 22 and keep transport errors distinct. | `a74061e`, `947ffe1` |
