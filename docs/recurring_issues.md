@@ -227,9 +227,12 @@ and failed deletions.
 
 ### Upstream Releases
 
-The [resolver](../scripts/ci/dependencies.sh) must check every page and reject downgrades. Verify
-changed Supercronic assets before updating checksums. `DependencyResolverTest` covers incomplete
-lists and changed assets after `9a2b54f`, `daca082` and `20d7640`.
+The [resolver](../scripts/ci/dependencies.sh) checks every page and rejects downgrades. In
+`6cc94ba`, missing release flags could hide a Supercronic update. Validate tags and flags before
+filtering out drafts and prereleases.
+
+Require a completed, nonempty upload for each architecture before accepting new checksums.
+`DependencyResolverTest` covers incomplete lists and changed assets after `9a2b54f`, `daca082` and `20d7640`.
 
 ### Published Package Probe
 
